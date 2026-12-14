@@ -11,7 +11,6 @@ categories = ["compression", "gui"]
 
 [dependencies]
 bzip2 = "0.6.1"
-drag = "2.1.1"
 eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "clipboard", "links", "system_fonts", "wayland", "x11"] }
 flate2 = "1.1.11"
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png"] }
@@ -23,6 +22,9 @@ sevenz-rust2 = "0.28.0"
 tar = "0.4.46"
 zip = { version = "9.9.0", default-features = false, features = ["aes-crypto", "bzip2", "deflate-flate2", "deflate64", "lzma", "ppmd", "zstd", "xz"] }
 zstd = "0.14.5"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+drag = "2.1.1"
 
 [profile.release]
 opt-level = "s"
