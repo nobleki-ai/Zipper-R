@@ -326,17 +326,28 @@ impl App {
         self.preview = Some((name, body));
     }
 
-    fn drag_out(&mut self, frame: &eframe::Frame, items: Vec<String>) {
+    fn drag_out(&mut self, _frame: &eframe::Frame, _items: Vec<String>) {
+        // `drag` uses GTK directly on Linux, but eframe is backed by winit and
+        // cannot provide the ApplicationWindow that `drag::start_drag` requires.
+        #[cfg(target_os = "linux")]
+        {
+            self.fail("Dragging files out is not supported on Linux.".into());
+            return;
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
         let Some(p) = self.path.clone() else { return };
-        let tmp = match archive::extract_to_temp(&p, &items, &self.pw()) {
+        let tmp = match archive::extract_to_temp(&p, &_items, &self.pw()) {
             Ok(t) => t,
             Err(e) => return self.fail(format!("Could not prepare files to drag: {e}")),
         };
-        let files: Vec<PathBuf> = items.iter().map(|i| tmp.join(i)).collect();
+        let files: Vec<PathBuf> = _items.iter().map(|i| tmp.join(i)).collect();
         let mut png = Vec::new();
         let _ = image::RgbaImage::from_pixel(32, 32, image::Rgba([37, 99, 235, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png);
-        if let Err(e) = drag::start_drag(frame, drag::DragItem::Files(files), drag::Image::Raw(png), |_, _| {}, drag::Options::default()) {
+        if let Err(e) = drag::start_drag(_frame, drag::DragItem::Files(files), drag::Image::Raw(png), |_, _| {}, drag::Options::default()) {
             self.fail(format!("Dragging out failed: {e}"));
+        }
         }
     }
 
