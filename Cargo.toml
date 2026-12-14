@@ -1,0 +1,33 @@
+[package]
+name = "zipper"
+version = "0.1.0"
+edition = "2024"
+description = "Zipper-R — a small, clean archive manager: open, extract, edit and convert ZIP, RAR, 7z, TAR and more"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/YOUR-NAME/zipper"
+keywords = ["archive", "zip", "rar", "7z", "egui"]
+categories = ["compression", "gui"]
+
+[dependencies]
+bzip2 = "0.6.1"
+drag = "2.1.1"
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "clipboard", "links", "system_fonts", "wayland", "x11"] }
+flate2 = "1.1.11"
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png"] }
+liblzma = "0.4.9"
+lz4_flex = "0.14.2"
+rars = { version = "0.13.4", default-features = false, features = ["write", "encryption"] }
+rfd = "0.18.0"
+sevenz-rust2 = "0.28.0"
+tar = "0.4.46"
+zip = { version = "9.9.0", default-features = false, features = ["aes-crypto", "bzip2", "deflate-flate2", "deflate64", "lzma", "ppmd", "zstd", "xz"] }
+zstd = "0.14.5"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
