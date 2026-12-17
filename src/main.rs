@@ -918,8 +918,14 @@ impl App {
         let files: Vec<PathBuf> = items.iter().map(|i| tmp.join(i)).collect();
         let mut png = Vec::new();
         let _ = image::RgbaImage::from_pixel(32, 32, image::Rgba([37, 99, 235, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png);
+        #[cfg(not(target_os = "linux"))]
         if let Err(e) = drag::start_drag(frame, drag::DragItem::Files(files), drag::Image::Raw(png), |_, _| {}, drag::Options::default()) {
             self.fail(format!("Dragging out failed: {e}"));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = (frame, files, png);
+            self.fail("Dragging files out isn't available on Linux yet — use Extract instead".into());
         }
     }
 
