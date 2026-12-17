@@ -1,13 +1,19 @@
 #![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
 mod archive;
+mod extra;
+mod extraction;
 mod icons;
+mod progress;
+mod udf;
 use icons::Icon;
 
 use archive::Entry;
 use eframe::egui::{self, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 use std::collections::{BTreeSet, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 static DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 fn dk() -> bool {
@@ -46,6 +52,289 @@ struct Row {
     enc: bool,
 }
 
+/// A long operation running on a background thread.
+struct Job {
+    title: String,
+    progress: Arc<progress::Control>,
+    background: bool,
+    rx: mpsc::Receiver<JobOut>,
+    start: Instant,
+}
+
+enum JobOut {
+    Msg(Result<String, String>),
+    Extract(Result<extraction::Report, String>, bool, bool),
+    Edit(Result<String, String>, Option<String>),
+    Test(Result<(), String>),
+    Preview(Result<(String, Vec<u8>, u64), String>),
+    Open(Result<PathBuf, String>),
+}
+
+impl JobOut {
+    fn error(&self) -> Option<&str> {
+        match self {
+            Self::Msg(r) | Self::Edit(r, _) => r.as_ref().err(),
+            Self::Extract(r, _, _) => r.as_ref().err(),
+            Self::Test(r) => r.as_ref().err(),
+            Self::Preview(r) => r.as_ref().err(),
+            Self::Open(r) => r.as_ref().err(),
+        }.map(String::as_str)
+    }
+
+    #[cfg(test)]
+    fn failed(&self) -> bool { self.error().is_some() }
+}
+
+fn launch_default(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        launch_windows_with(path, |file| {
+            // Pass the document directly to its file association, not Explorer's folder parser.
+            unsafe {
+                windows_sys::Win32::UI::Shell::ShellExecuteW(
+                    std::ptr::null_mut(),
+                    windows_sys::w!("open"),
+                    file.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+                ) as isize
+            }
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        #[cfg(target_os = "macos")]
+        let mut c = std::process::Command::new("open");
+        #[cfg(not(target_os = "macos"))]
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(windows)]
+fn launch_windows_with(path: &Path, open: impl FnOnce(&[u16]) -> isize) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    if !path.metadata().map_err(|e| format!("{}: {e}", path.display()))?.is_file() {
+        return Err("The extracted item is not a file".into());
+    }
+    let mut file: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if file.contains(&0) {
+        return Err("The file name contains an invalid null character".into());
+    }
+    file.push(0);
+    let result = open(&file);
+    if result > 32 {
+        Ok(())
+    } else if result == 31 || result == 27 {
+        Err("Windows has no usable default app for this file type. Choose one in Settings > Apps > Default apps".into())
+    } else {
+        Err(format!("Windows could not open {} (shell error {result})", path.display()))
+    }
+}
+
+#[cfg(all(test, windows))]
+mod file_open_tests {
+    use super::*;
+
+    #[test]
+    fn windows_opener_passes_the_exact_file_path_without_command_line_quoting() {
+        let path = std::env::current_dir().unwrap().join("target").join(format!("readme \u{00e9} & sample-{}.txt", std::process::id()));
+        std::fs::write(&path, "readme").unwrap();
+        let result = launch_windows_with(&path, |wide| {
+            let decoded = String::from_utf16(&wide[..wide.len() - 1]).unwrap();
+            assert_eq!(Path::new(&decoded), path);
+            assert_eq!(wide.last(), Some(&0));
+            33
+        });
+        std::fs::remove_file(path).unwrap();
+        result.unwrap();
+    }
+
+    #[test]
+    fn windows_opener_reports_association_failures_instead_of_claiming_success() {
+        let path = std::env::current_exe().unwrap();
+        let error = launch_windows_with(&path, |_| 31).unwrap_err();
+        assert!(error.contains("default app"));
+        assert!(launch_windows_with(&path, |_| 5).unwrap_err().contains("shell error 5"));
+    }
+
+    #[test]
+    fn windows_opener_never_dispatches_a_folder_or_missing_file() {
+        let dir = std::env::current_dir().unwrap();
+        assert!(launch_windows_with(&dir, |_| panic!("a folder must not be opened")).is_err());
+        let missing = dir.join("target").join(format!("missing-open-test-{}.mp4", std::process::id()));
+        assert!(launch_windows_with(&missing, |_| panic!("a missing file must not be opened")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod progress_ui_tests {
+    use super::*;
+
+    fn draw(ctx: &egui::Context, job: &mut Option<Job>, events: Vec<egui::Event>) -> egui::FullOutput {
+        let mut output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1260.0, 780.0))),
+            events,
+            ..Default::default()
+        }, |ui| App::progress_window(job, ui.ctx()));
+        output.textures_delta.clear();
+        output
+    }
+
+    fn click(ctx: &egui::Context, job: &mut Option<Job>, label: &str) {
+        draw(ctx, job, vec![]);
+        let output = draw(ctx, job, vec![]);
+        let pos = output.shapes.iter().find_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+            _ => None,
+        }).unwrap_or_else(|| panic!("button not rendered: {label}"));
+        draw(ctx, job, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE,
+        }]);
+        draw(ctx, job, vec![egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+
+    #[test]
+    fn background_keeps_work_running_and_cancel_signals_the_worker() {
+        let ctx = egui::Context::default();
+        let control = progress::Control::new("Extracting files", 6, 1);
+        let (tx, rx) = mpsc::channel();
+        let (go, wait) = mpsc::channel();
+        let worker_control = control.clone();
+        let worker = std::thread::spawn(move || {
+            wait.recv().unwrap();
+            tx.send(progress::run(worker_control, || {
+                JobOut::Msg(progress::copy("readme.txt", 6, &mut &b"readme"[..], std::io::sink()).map(|_| "Done".into()).map_err(|e| e.to_string()))
+            })).unwrap();
+        });
+        let mut job = Some(Job { title: "Extracting".into(), progress: control.clone(), background: false, rx, start: Instant::now() });
+        click(&ctx, &mut job, "Run in background");
+        assert!(job.as_ref().unwrap().background);
+        assert!(!control.cancel.is_cancelled());
+        go.send(()).unwrap();
+        let result = job.as_ref().unwrap().rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!result.failed());
+        assert_eq!(control.snapshot().done, 6);
+        worker.join().unwrap();
+        job.as_mut().unwrap().background = false;
+        click(&ctx, &mut job, "Cancel");
+        assert!(control.cancel.is_cancelled());
+        assert!(progress::run(control, progress::check).is_err());
+    }
+}
+
+#[cfg(test)]
+mod extraction_ui_tests {
+    use super::*;
+
+    #[test]
+    fn extraction_opens_options_with_safe_defaults_without_starting_work() {
+        let mut app = App::new(None, vec![]);
+        app.path = Some(PathBuf::from("sample.zip"));
+        app.entries.push(Entry { path: "readme.txt".into(), size: 8, ..Default::default() });
+        app.selected.insert("readme.txt".into());
+        app.destinations.push(PathBuf::from("target"));
+        app.extract(true);
+        assert!(app.dialog == Dialog::Extract(true));
+        assert!(app.extract_policy == extraction::Conflict::Skip);
+        assert!(!app.extract_open);
+        assert!(app.job.is_none());
+        assert_eq!(app.extract_destination, "target");
+        assert!(app.selected.contains("readme.txt"));
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1260.0, 780.0))), ..Default::default() };
+        let mut first = ctx.run_ui(input(), |ui| app.dialogs(ui.ctx()));
+        first.textures_delta.clear();
+        let mut output = ctx.run_ui(input(), |ui| app.dialogs(ui.ctx()));
+        output.textures_delta.clear();
+        let labels: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        }).collect();
+        assert!(labels.iter().any(|text| text.contains("Skip existing files")));
+        assert!(labels.iter().any(|text| text.contains("Replace existing files")));
+        assert!(labels.iter().any(|text| text.contains("Rename extracted files")));
+        assert!(app.job.is_none());
+    }
+}
+
+#[cfg(test)]
+mod password_tests {
+    use super::*;
+
+    fn encrypted_app() -> App {
+        let mut app = App::new(None, vec![]);
+        app.path = Some(PathBuf::from("encrypted.rar"));
+        app.entries.push(Entry { path: "readme.txt".into(), encrypted: true, ..Default::default() });
+        app.selected.insert("readme.txt".into());
+        app
+    }
+
+    #[test]
+    fn entering_password_readies_archive_without_testing_or_changing_selection() {
+        let mut app = encrypted_app();
+        app.test_blocked = true;
+        app.in1 = "secret".into();
+        app.submit_password(Act::Unlock, &egui::Context::default());
+        assert_eq!(app.password, "secret");
+        assert!(app.in1.is_empty());
+        assert!(app.job.is_none());
+        assert!(app.dialog == Dialog::None);
+        assert!(app.selected.contains("readme.txt"));
+        assert!(!app.needs_password());
+        assert!(!app.test_blocked);
+    }
+
+    #[test]
+    fn operations_prompt_only_when_requested_and_empty_password_does_not_start_work() {
+        let mut app = encrypted_app();
+        let ctx = egui::Context::default();
+        assert!(app.dialog == Dialog::None);
+        app.extract(false);
+        assert!(app.dialog == Dialog::Password(Act::Extract(false)));
+        assert!(app.job.is_none());
+        app.dialog = Dialog::None;
+        app.view(&ctx);
+        assert!(app.dialog == Dialog::Password(Act::View));
+        app.submit_password(Act::View, &ctx);
+        assert!(app.dialog == Dialog::Password(Act::View));
+        assert!(app.job.is_none());
+        assert!(app.error);
+        app.in1 = "secret".into();
+        app.submit_password(Act::View, &ctx);
+        let preview = app.job.take().expect("password should resume only the requested preview");
+        assert_eq!(preview.title, "Preparing preview");
+        preview.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        app.password.clear();
+        app.dialog = Dialog::None;
+        app.test();
+        assert!(app.dialog == Dialog::Password(Act::Test));
+        app.in1 = "secret".into();
+        app.submit_password(Act::Test, &ctx);
+        let job = app.job.take().expect("explicit Test should start a test");
+        assert_eq!(job.title, "Testing archive");
+        job.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+}
+
+fn fmt_dur(secs: f32) -> String {
+    let s = secs as u64;
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
+fn is_risky(ext: &str) -> bool {
+    ["exe", "msi", "bat", "cmd", "com", "scr", "ps1", "vbs", "vbe", "js", "jse", "wsf", "hta", "jar", "lnk", "reg", "dll", "sh", "app", "pif", "cpl", "msc", "appx", "msix"].contains(&ext)
+}
+
+const TEXT_EXTS: &[&str] = &[
+    "txt", "md", "log", "csv", "tsv", "json", "xml", "html", "htm", "css", "js", "ini", "cfg", "conf", "toml", "yaml", "yml", "rs", "py", "c", "h", "cpp", "hpp", "java", "cs", "go", "rb", "php", "sh", "bat", "cmd", "ps1", "sql", "tex", "srt", "vtt", "nfo", "readme", "license",
+];
+
 struct App {
     path: Option<PathBuf>,
     entries: Vec<Entry>,
@@ -74,12 +363,18 @@ struct App {
     snap_n: u32,
     fmt_idx: usize,
     recent: Vec<PathBuf>,
+    destinations: Vec<PathBuf>,
+    extract_destination: String,
+    extract_policy: extraction::Conflict,
+    extract_open: bool,
+    last_destination: Option<PathBuf>,
     preview: Option<(String, Body)>,
     quit: bool,
     banner_dismissed: bool,
     test_blocked: bool,
     force_locked: bool,
     pending_open: Option<PathBuf>,
+    job: Option<Job>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -87,6 +382,7 @@ enum Act {
     Extract(bool),
     Test,
     View,
+    OpenFile,
     Unlock,
     Open,
 }
@@ -104,6 +400,8 @@ enum Dialog {
     SetPassword,
     Split,
     ConfirmDelete,
+    Extract(bool),
+    Help,
     Settings,
     SaveAs,
     Rename,
@@ -150,6 +448,18 @@ fn home(sub: &str) -> Option<PathBuf> {
     Some(PathBuf::from(h).join(sub))
 }
 
+fn launch_folder(path: &Path) -> Result<(), String> {
+    if !path.is_dir() { return Err("The destination folder no longer exists".into()); }
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let mut command = std::process::Command::new("explorer.exe");
+    #[cfg(target_os = "macos")]
+    let mut command = std::process::Command::new("open");
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let mut command = std::process::Command::new("xdg-open");
+    command.arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
 fn config_dir() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
     Some(base.join("zipper"))
@@ -192,6 +502,50 @@ fn apply_theme(ctx: &egui::Context) {
 }
 
 impl App {
+    fn new(shot: Option<String>, recent: Vec<PathBuf>) -> Self {
+        Self {
+            path: None,
+            entries: vec![],
+            cwd: vec![],
+            back: vec![],
+            fwd: vec![],
+            selected: HashSet::new(),
+            filter: String::new(),
+            status: String::new(),
+            error: false,
+            frames: 0,
+            shot,
+            password: String::new(),
+            level_idx: 2,
+            dialog: Dialog::None,
+            in1: String::new(),
+            in2: String::new(),
+            source: None,
+            undo: vec![],
+            redo: vec![],
+            saved_depth: 0,
+            snap_n: 0,
+            fmt_idx: 0,
+            recent,
+            destinations: vec![],
+            extract_destination: String::new(),
+            extract_policy: extraction::Conflict::Skip,
+            extract_open: false,
+            last_destination: None,
+            preview: None,
+            quit: false,
+            banner_dismissed: false,
+            test_blocked: false,
+            force_locked: false,
+            pending_open: None,
+            job: None,
+            sort_col: 0,
+            sort_asc: true,
+            expanded: HashSet::new(),
+            base: vec![],
+        }
+    }
+
     fn toggle_dark(&mut self, ctx: &egui::Context) {
         let now = !dk();
         DARK.store(now, std::sync::atomic::Ordering::Relaxed);
@@ -212,28 +566,258 @@ impl App {
         }
     }
 
+    fn remember_destination(&mut self, path: &Path) -> Result<(), String> {
+        self.destinations.retain(|p| p != path);
+        self.destinations.insert(0, path.to_path_buf());
+        self.destinations.truncate(8);
+        let dir = config_dir().ok_or("Could not find a settings folder to save recent destinations")?;
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Could not save recent destinations: {e}"))?;
+        let content = self.destinations.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("\n");
+        std::fs::write(dir.join("destinations.txt"), content).map_err(|e| format!("Could not save recent destinations: {e}"))
+    }
+
     fn quit_now(&mut self, ctx: &egui::Context) {
         self.quit = true;
         let _ = std::fs::remove_dir_all(self.tmp_dir());
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
-    fn edit(&mut self, done: String, f: impl FnOnce(&std::path::Path) -> Result<(), String>) {
+    fn edit(&mut self, done: String, f: impl FnOnce(&Path) -> Result<(), String> + Send + 'static) {
+        self.edit_with(done, None, f);
+    }
+
+    fn edit_with(&mut self, done: String, pw_after: Option<String>, f: impl FnOnce(&Path) -> Result<(), String> + Send + 'static) {
+        if self.busy() {
+            return;
+        }
         if let Err(e) = self.begin_edit() {
             return self.fail(e);
         }
         let p = self.path.clone().unwrap();
-        let r = f(&p);
-        self.end_edit(r.is_ok());
-        match r {
-            Ok(()) => {
-                self.refresh();
-                self.ok(done);
-            }
-            Err(e) => self.fail(e),
+        self.spawn_job("Updating archive", "Rewriting archive", 0, 0, move || JobOut::Edit(f(&p).map(|_| done), pw_after));
+    }
+
+    fn busy(&mut self) -> bool {
+        if self.job.is_some() {
+            self.fail("Please wait — another operation is still running".into());
+            true
+        } else {
+            false
         }
     }
 
+    fn spawn_job(&mut self, title: &str, detail: &str, total: u64, files: usize, work: impl FnOnce() -> JobOut + Send + 'static) {
+        let (tx, rx) = mpsc::channel();
+        let progress = progress::Control::new(detail, total, files);
+        let control = progress.clone();
+        std::thread::spawn(move || {
+            let out = progress::run(control, work);
+            let _ = tx.send(out);
+        });
+        self.status.clear();
+        self.job = Some(Job { title: title.to_string(), progress, background: false, rx, start: Instant::now() });
+    }
+
+    /// One line describing the running operation, for the status bar: (text, fraction, known).
+    fn job_line(&self) -> Option<(String, f32, bool)> {
+        let j = self.job.as_ref()?;
+        let s = j.progress.snapshot();
+        let frac = s.fraction();
+        let mut text = if j.progress.cancel.is_cancelled() { "Cancelling...".into() } else { j.title.clone() };
+        if let Some(f) = frac { text.push_str(&format!(" · {:.0}%", f * 100.0)); }
+        if let Some(eta) = s.remaining() { text.push_str(&format!(" · {} left", fmt_dur(eta.as_secs_f32()))); }
+        Some((text, frac.unwrap_or(0.0), frac.is_some()))
+    }
+
+    fn poll_job(&mut self, ctx: &egui::Context) {
+        let res = self.job.as_ref().map(|j| j.rx.try_recv());
+        match res {
+            Some(Ok(out)) => {
+                let cancelled = self.job.take().is_some_and(|j| j.progress.cancel.is_cancelled());
+                if let Some(error) = out.error().filter(|_| cancelled && !matches!(out, JobOut::Extract(..))) {
+                    if matches!(out, JobOut::Edit(..)) { self.end_edit(false); }
+                    self.fail(format!("Cancellation requested: {error}. Completed files were kept; an interrupted file may be incomplete."));
+                } else {
+                    self.apply_job(out, ctx);
+                }
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.job = None;
+                self.fail("The operation stopped unexpectedly".into());
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) => ctx.request_repaint_after(Duration::from_millis(100)),
+            None => {}
+        }
+    }
+
+    fn apply_job(&mut self, out: JobOut, ctx: &egui::Context) {
+        match out {
+            JobOut::Msg(Ok(m)) => self.ok(m),
+            JobOut::Msg(Err(e)) => self.fail(e),
+            JobOut::Extract(r, selected_only, open_folder) => match r {
+                Ok(report) => {
+                    self.last_destination = Some(report.destination.clone());
+                    let message = format!("{} file(s) saved, {} skipped. Destination: {}", report.written, report.skipped, report.destination.display());
+                    let saved = self.remember_destination(&report.destination);
+                    let opened = if open_folder { launch_folder(&report.destination) } else { Ok(()) };
+                    match (saved, opened) {
+                        (Ok(()), Ok(())) => self.ok(message),
+                        (saved, opened) => {
+                            let mut details = vec![message];
+                            if let Err(e) = saved { details.push(e); }
+                            if let Err(e) = opened { details.push(format!("Could not open destination: {e}")); }
+                            self.fail(details.join(". "));
+                        }
+                    }
+                },
+                Err(e) => {
+                    if self.pw_err(&e) {
+                        self.in1.clear();
+                        self.dialog = Dialog::Password(Act::Extract(selected_only));
+                    } else {
+                        self.fail(format!("Extract failed: {e}"));
+                    }
+                }
+            },
+            JobOut::Edit(r, pw_after) => {
+                self.end_edit(r.is_ok());
+                match r {
+                    Ok(m) => {
+                        if let Some(p) = pw_after {
+                            self.password = p;
+                        }
+                        self.refresh();
+                        self.ok(m);
+                    }
+                    Err(e) => self.fail(e),
+                }
+            }
+            JobOut::Test(r) => match r {
+                Ok(()) => {
+                    self.test_blocked = false;
+                    self.ok("Archive is OK — no errors found".into());
+                }
+                Err(e) => {
+                    if self.pw_err(&e) {
+                        self.test_blocked = true;
+                        self.fail("Last test: password required".into());
+                    } else {
+                        self.fail(format!("Last test: {}", e.to_lowercase()));
+                    }
+                }
+            },
+            JobOut::Preview(r) => match r {
+                Ok((name, bytes, size)) => self.show_preview(ctx, name, bytes, size),
+                Err(e) => {
+                    if self.pw_err(&e) {
+                        self.in1.clear();
+                        self.dialog = Dialog::Password(Act::View);
+                    } else {
+                        self.fail(format!("Preview failed: {e}"));
+                    }
+                }
+            },
+            JobOut::Open(r) => match r {
+                Ok(path) => match launch_default(&path) {
+                    Ok(()) => self.ok(format!("Opened {} in your default app", path.file_name().unwrap_or_default().to_string_lossy())),
+                    Err(e) => self.fail(format!("Could not open the file: {e}")),
+                },
+                Err(e) => {
+                    if self.pw_err(&e) {
+                        self.in1.clear();
+                        self.dialog = Dialog::Password(Act::OpenFile);
+                    } else {
+                        self.fail(format!("Could not extract the file to open it: {e}"));
+                    }
+                }
+            },
+        }
+    }
+
+    fn progress_window(job: &mut Option<Job>, ctx: &egui::Context) {
+        let Some(j) = job else { return };
+        if j.background { return; }
+        let s = j.progress.snapshot();
+        let cancelling = j.progress.cancel.is_cancelled();
+        egui::Window::new("zipper-r progress")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(490.0)
+            .show(ctx, |ui| {
+                ui.set_min_width(470.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(&j.title).strong().size(17.0));
+                });
+                ui.label(RichText::new(&s.phase).size(12.5).color(muted()));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.strong("Overall progress");
+                    if s.files > 0 { ui.label(format!("{} / {} files", s.finished, s.files)); }
+                });
+                let overall = s.fraction();
+                let text = if s.total > 0 {
+                    format!("{:.0}%  ·  {} / {}", overall.unwrap_or(0.0) * 100.0, human(s.done), human(s.total))
+                } else if s.files > 0 {
+                    format!("{} / {} files  ·  {} processed", s.finished, s.files, human(s.done))
+                } else if s.done > 0 {
+                    format!("{} processed  ·  total size unknown", human(s.done))
+                } else { "Preparing...".into() };
+                ui.add(egui::ProgressBar::new(overall.unwrap_or(0.0)).animate(overall.is_none()).text(text));
+                ui.add_space(10.0);
+                ui.strong("Current file");
+                let file = if s.file.is_empty() { "Waiting for file data..." } else { &s.file };
+                ui.add(egui::Label::new(RichText::new(file).color(muted())).truncate()).on_hover_text(file);
+                let file_frac = if s.file_total > 0 { Some((s.file_done as f64 / s.file_total as f64).min(1.0) as f32) } else { None };
+                let text = file_frac.map(|f| format!("{:.0}%  ·  {} / {}", f * 100.0, human(s.file_done), human(s.file_total)))
+                    .unwrap_or_else(|| if s.file_done > 0 { format!("{} processed  ·  size unknown", human(s.file_done)) } else { "Waiting / decoding...".into() });
+                ui.add(egui::ProgressBar::new(file_frac.unwrap_or(0.0)).animate(file_frac.is_none()).text(text));
+                ui.add_space(12.0);
+                let elapsed = s.started.elapsed().as_secs_f32();
+                let speed = if elapsed > 0.5 { s.done as f32 / elapsed } else { 0.0 };
+                ui.label(RichText::new(format!("{} elapsed  ·  {}/s", fmt_dur(j.start.elapsed().as_secs_f32()), human(speed as u64))).color(muted()));
+                if let Some(eta) = s.remaining() {
+                    let finish = std::time::SystemTime::now() + eta;
+                    let epoch = finish.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                    ui.label(format!("Estimated completion: {} UTC ({} remaining)", archive::fmt_epoch(epoch), fmt_dur(eta.as_secs_f32())));
+                } else {
+                    ui.label("Estimated completion: calculating...");
+                }
+                if cancelling {
+                    ui.label(RichText::new("Cancelling... waiting for the current codec step to stop.").color(muted()));
+                } else {
+                    ui.label(RichText::new("Estimates update as data arrives; solid archives may need preparation.").size(11.5).color(muted()));
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Run in background").clicked() { j.background = true; }
+                    if ui.add_enabled(!cancelling, egui::Button::new("Cancel")).clicked() { j.progress.cancel.cancel(); }
+                });
+            });
+    }
+
+    fn show_preview(&mut self, ctx: &egui::Context, name: String, bytes: Vec<u8>, size: u64) {
+        let ext = name.rsplit_once('.').map(|x| x.1.to_lowercase()).unwrap_or_default();
+        let body = if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp") {
+            match image::load_from_memory(&bytes) {
+                Ok(img) => {
+                    let rgba = img.to_rgba8();
+                    let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+                    let tex = ctx.load_texture(&name, egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw()), Default::default());
+                    Body::Image(tex, w as f32, h as f32)
+                }
+                Err(_) => Body::Msg("This image could not be decoded.".into()),
+            }
+        } else if !bytes[..bytes.len().min(8000)].contains(&0) && std::str::from_utf8(&bytes).is_ok() {
+            let s = String::from_utf8_lossy(&bytes);
+            Body::Text(s.chars().take(200_000).collect())
+        } else {
+            Body::Msg(format!("No preview for this kind of file ({}). Use Extract to open it.", human(size)))
+        };
+        self.preview = Some((name, body));
+    }
     fn open_rename(&mut self) {
         if self.selected.len() != 1 {
             return self.fail("Select one item to rename".into());
@@ -278,6 +862,13 @@ impl App {
     }
 
     fn view(&mut self, ctx: &egui::Context) {
+        self.view_file(ctx, false);
+    }
+
+    fn view_file(&mut self, _ctx: &egui::Context, open_default: bool) {
+        if self.busy() {
+            return;
+        }
         let Some(p) = self.path.clone() else { return };
         if self.selected.len() != 1 {
             return self.fail("Select one file to preview".into());
@@ -286,68 +877,49 @@ impl App {
         let Some(e) = self.entries.iter().find(|e| e.path == full && !e.is_dir).cloned() else {
             return self.fail("Select a file (not a folder) to preview".into());
         };
-        if e.size > 30 * 1024 * 1024 {
-            return self.fail("That file is over 30 MB — extract it instead of previewing".into());
-        }
         if self.needs_password() {
             self.in1.clear();
-            self.dialog = Dialog::Password(Act::View);
+            self.dialog = Dialog::Password(if open_default { Act::OpenFile } else { Act::View });
             return;
         }
-        let bytes = match archive::read_entry(&p, &full, &self.pw()) {
-            Ok(b) => b,
-            Err(e) => {
-                if self.pw_err(&e) {
-                    self.in1.clear();
-                    self.dialog = Dialog::Password(Act::View);
-                    return;
-                }
-                return self.fail(format!("Preview failed: {e}"));
-            }
-        };
         let name = full.rsplit('/').next().unwrap_or(&full).to_string();
         let ext = name.rsplit_once('.').map(|x| x.1.to_lowercase()).unwrap_or_default();
-        let body = if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp") {
-            match image::load_from_memory(&bytes) {
-                Ok(img) => {
-                    let rgba = img.to_rgba8();
-                    let (w, h) = (rgba.width() as usize, rgba.height() as usize);
-                    let tex = ctx.load_texture(&name, egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw()), Default::default());
-                    Body::Image(tex, w as f32, h as f32)
-                }
-                Err(_) => Body::Msg("This image could not be decoded.".into()),
-            }
-        } else if !bytes[..bytes.len().min(8000)].contains(&0) && std::str::from_utf8(&bytes).is_ok() {
-            let s = String::from_utf8_lossy(&bytes);
-            Body::Text(s.chars().take(200_000).collect())
+        let is_img = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp");
+        let texty = ext.is_empty() || TEXT_EXTS.contains(&ext.as_str());
+        let in_app = !open_default && ((is_img && e.size <= 30 * 1024 * 1024) || (texty && e.size <= 5 * 1024 * 1024));
+        let pw = self.pw();
+        self.snap_n += 1;
+        let n = self.snap_n;
+        if in_app {
+            let (size, name2) = (e.size, name.clone());
+            self.spawn_job("Preparing preview", &name, e.size, 1, move || {
+                JobOut::Preview(archive::read_entry(&p, &full, &pw).map(|b| (name2, b, size)))
+            });
         } else {
-            Body::Msg(format!("No preview for this kind of file ({}). Use Extract to open it.", human(e.size)))
-        };
-        self.preview = Some((name, body));
+            if is_risky(&ext) {
+                return self.fail("For safety, programs and scripts aren't opened from inside an archive — extract it first".into());
+            }
+            let tmp = self.tmp_dir().join("open").join(n.to_string());
+            self.spawn_job("Extracting to open", &name, e.size, 1, move || {
+                let r = archive::extract(&p, &tmp, &[full.clone()], &pw).map(|_| tmp.join(&full));
+                JobOut::Open(r)
+            });
+        }
     }
-
-    fn drag_out(&mut self, _frame: &eframe::Frame, _items: Vec<String>) {
-        // `drag` uses GTK directly on Linux, but eframe is backed by winit and
-        // cannot provide the ApplicationWindow that `drag::start_drag` requires.
-        #[cfg(target_os = "linux")]
-        {
-            self.fail("Dragging files out is not supported on Linux.".into());
+    fn drag_out(&mut self, frame: &eframe::Frame, items: Vec<String>) {
+        if self.busy() {
             return;
         }
-
-        #[cfg(not(target_os = "linux"))]
-        {
         let Some(p) = self.path.clone() else { return };
-        let tmp = match archive::extract_to_temp(&p, &_items, &self.pw()) {
+        let tmp = match archive::extract_to_temp(&p, &items, &self.pw()) {
             Ok(t) => t,
             Err(e) => return self.fail(format!("Could not prepare files to drag: {e}")),
         };
-        let files: Vec<PathBuf> = _items.iter().map(|i| tmp.join(i)).collect();
+        let files: Vec<PathBuf> = items.iter().map(|i| tmp.join(i)).collect();
         let mut png = Vec::new();
         let _ = image::RgbaImage::from_pixel(32, 32, image::Rgba([37, 99, 235, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png);
-        if let Err(e) = drag::start_drag(_frame, drag::DragItem::Files(files), drag::Image::Raw(png), |_, _| {}, drag::Options::default()) {
+        if let Err(e) = drag::start_drag(frame, drag::DragItem::Files(files), drag::Image::Raw(png), |_, _| {}, drag::Options::default()) {
             self.fail(format!("Dragging out failed: {e}"));
-        }
         }
     }
 
@@ -356,6 +928,9 @@ impl App {
     }
 
     fn open_pw(&mut self, p: PathBuf, pw: String) {
+        if self.busy() {
+            return;
+        }
         match archive::list(&p, &pw) {
             Ok(mut v) => {
                 v.retain(|e| !e.path.is_empty() && e.path != ".");
@@ -411,7 +986,7 @@ impl App {
 
     fn pick_open(&mut self, dir: Option<PathBuf>) {
         let mut d = rfd::FileDialog::new()
-            .add_filter("Archives", &["zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "zst", "tzst", "lz4", "cab", "iso", "jar", "cbz", "cbr", "docx", "xlsx", "pptx", "epub", "apk", "war", "whl", "wim", "arj", "lzh", "cpio", "rpm", "deb", "vhd", "dmg"])
+            .add_filter("Archives", &["zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "zst", "tzst", "lz4", "cab", "iso", "jar", "cbz", "cbr", "docx", "xlsx", "pptx", "epub", "apk", "war", "whl", "wim", "arj", "lzh", "lha", "sit", "cpio", "rpm", "deb", "udeb", "a", "ar", "lib", "vhd", "dmg"])
             .add_filter("All files", &["*"]);
         if let Some(dir) = dir {
             d = d.set_directory(dir);
@@ -425,6 +1000,31 @@ impl App {
         if to != self.cwd {
             self.back.push(std::mem::replace(&mut self.cwd, to));
             self.fwd.clear();
+        }
+    }
+
+    fn submit_password(&mut self, act: Act, ctx: &egui::Context) {
+        if self.in1.is_empty() {
+            self.dialog = Dialog::Password(act);
+            self.fail("Enter a password or cancel to provide it later".into());
+            return;
+        }
+        self.password = std::mem::take(&mut self.in1);
+        self.dialog = Dialog::None;
+        match act {
+            Act::Open => {
+                if let Some(p) = self.pending_open.take() {
+                    self.open_pw(p, self.password.clone());
+                }
+            }
+            Act::Extract(s) => self.extract(s),
+            Act::Test => self.test(),
+            Act::View => self.view(ctx),
+            Act::OpenFile => self.view_file(ctx, true),
+            Act::Unlock => {
+                self.test_blocked = false;
+                self.ok("Password saved for this archive - ready to extract or preview".into());
+            }
         }
     }
 
@@ -443,6 +1043,9 @@ impl App {
     }
 
     fn extract(&mut self, selected_only: bool) {
+        if self.busy() {
+            return;
+        }
         if self.path.is_none() {
             return;
         }
@@ -454,44 +1057,44 @@ impl App {
             self.dialog = Dialog::Password(Act::Extract(selected_only));
             return;
         }
-        let Some(p) = self.path.clone() else { return };
-        let sel: Vec<String> = if selected_only { self.selected.iter().cloned().collect() } else { vec![] };
-        let Some(dir) = rfd::FileDialog::new().set_title("Extract to…").pick_folder() else { return };
-        match archive::extract(&p, &dir, &sel, &self.pw()) {
-            Ok(()) => self.ok(format!("Extracted to {}", dir.display())),
-            Err(e) => {
-                if self.pw_err(&e) {
-                    self.in1.clear();
-                    self.dialog = Dialog::Password(Act::Extract(selected_only));
-                } else {
-                    self.fail(format!("Extract failed: {e}"))
-                }
+        if self.extract_destination.is_empty() {
+            if let Some(dir) = self.destinations.first() {
+                self.extract_destination = dir.to_string_lossy().to_string();
             }
         }
+        self.dialog = Dialog::Extract(selected_only);
+    }
+
+    fn extract_to(&mut self, p: PathBuf, dir: PathBuf, sel: Vec<String>, selected_only: bool) {
+        if self.busy() { return; }
+        let all = sel.is_empty();
+        let Some(total) = self.entries.iter().filter(|e| !e.is_dir && (all || archive::matches(&e.path, &sel)))
+            .try_fold(0u64, |total, e| total.checked_add(e.size)) else {
+                return self.fail("Extracted size exceeds the supported limit".into());
+            };
+        let pw = self.pw();
+        let entries = self.entries.clone();
+        let policy = self.extract_policy;
+        let open_folder = self.extract_open;
+        let files = self.entries.iter().filter(|e| !e.is_dir && (all || archive::matches(&e.path, &sel))).count();
+        self.spawn_job("Extracting", &format!("To {}", dir.display()), total, files, move || {
+            JobOut::Extract(extraction::run(&p, &dir, &sel, &pw, &entries, policy), selected_only, open_folder)
+        });
     }
 
     fn test(&mut self) {
+        if self.busy() {
+            return;
+        }
         let Some(p) = self.path.clone() else { return };
         if self.needs_password() {
-            self.test_blocked = true;
-            return self.fail("Last test: password required".into());
+            self.in1.clear();
+            self.dialog = Dialog::Password(Act::Test);
+            return;
         }
-        match archive::test(&p, &self.pw()) {
-            Ok(()) => {
-                self.test_blocked = false;
-                self.ok("Archive is OK — no errors found".into())
-            }
-            Err(e) => {
-                if self.pw_err(&e) {
-                    self.test_blocked = true;
-                    self.fail("Last test: password required".into())
-                } else {
-                    self.fail(format!("Last test: {}", e.to_lowercase()))
-                }
-            }
-        }
+        let pw = self.pw();
+        self.spawn_job("Testing archive", "Verifying file contents", self.entries.iter().map(|e| e.size).sum(), self.entries.iter().filter(|e| !e.is_dir).count(), move || JobOut::Test(archive::test(&p, &pw)));
     }
-
     fn level(&self) -> u8 {
         [0, 1, 6, 9][self.level_idx.min(3)]
     }
@@ -586,7 +1189,7 @@ impl App {
     fn handle_drop(&mut self, files: Vec<PathBuf>) {
         let is_archive = |p: &PathBuf| {
             let n = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-            [".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz", ".zst", ".lz4", ".cab", ".iso", ".jar", ".cbz", ".cbr", ".epub", ".apk", ".whl", ".wim", ".arj", ".lzh", ".cpio", ".rpm", ".deb"].iter().any(|e| n.ends_with(e))
+            [".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz", ".zst", ".lz4", ".cab", ".iso", ".jar", ".cbz", ".cbr", ".epub", ".apk", ".whl", ".wim", ".arj", ".lzh", ".lha", ".sit", ".cpio", ".rpm", ".deb", ".udeb", ".a", ".ar"].iter().any(|e| n.ends_with(e))
         };
         if self.path.is_none() || (files.len() == 1 && is_archive(&files[0])) {
             self.open(files[0].clone());
@@ -597,39 +1200,22 @@ impl App {
 
     fn delete(&mut self) {
         let sel: Vec<String> = self.selected.iter().cloned().collect();
-        if let Err(e) = self.begin_edit() {
-            return self.fail(e);
-        }
-        let p = self.path.clone().unwrap();
-        let r = archive::delete_entries(&p, &sel, &self.pw());
-        self.end_edit(r.is_ok());
-        match r {
-            Ok(()) => {
-                self.refresh();
-                self.ok(format!("Deleted {} item(s) — Save to keep the change", sel.len()));
-            }
-            Err(e) => self.fail(e),
-        }
+        let pw = self.pw();
+        let n = sel.len();
+        self.edit(format!("Deleted {n} item(s) — Save to keep the change"), move |p| archive::delete_entries(p, &sel, &pw));
     }
 
     fn encrypt(&mut self, pw: &str) {
-        if let Err(e) = self.begin_edit() {
-            return self.fail(e);
-        }
-        let p = self.path.clone().unwrap();
-        let r = archive::encrypt_zip(&p, pw, self.level(), &self.pw());
-        self.end_edit(r.is_ok());
-        match r {
-            Ok(()) => {
-                self.password = pw.to_string();
-                self.refresh();
-                self.ok("Archive encrypted — Save to keep the change".into());
-            }
-            Err(e) => self.fail(e),
-        }
+        let newpw = pw.to_string();
+        let old = self.pw();
+        let level = self.level();
+        let np = newpw.clone();
+        self.edit_with("Archive encrypted — Save to keep the change".into(), Some(newpw), move |p| archive::encrypt_zip(p, &np, level, &old));
     }
-
     fn undo_redo(&mut self, undo: bool) {
+        if self.busy() {
+            return;
+        }
         let popped = if undo { self.undo.pop() } else { self.redo.pop() };
         let Some(s) = popped else { return };
         let Some(cur) = self.path.clone() else { return };
@@ -647,6 +1233,9 @@ impl App {
     }
 
     fn save(&mut self) {
+        if self.busy() {
+            return;
+        }
         let (Some(src), Some(cur)) = (self.source.clone(), self.path.clone()) else { return };
         if !self.dirty() {
             return self.ok("No changes to save".into());
@@ -661,6 +1250,9 @@ impl App {
     }
 
     fn do_save_as(&mut self) {
+        if self.busy() {
+            return;
+        }
         let Some(cur) = self.path.clone() else { return };
         let fmt = archive::OutFmt::ALL[self.fmt_idx.min(archive::OutFmt::ALL.len() - 1)];
         let name = self.source.as_ref().and_then(|s| s.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or("archive".into());
@@ -670,26 +1262,122 @@ impl App {
         if !dest.to_string_lossy().to_lowercase().ends_with(fmt.ext()) {
             dest = PathBuf::from(format!("{}.{}", dest.display(), fmt.ext()));
         }
-        match archive::convert(&cur, &self.pw(), &dest, fmt) {
-            Ok(()) => self.ok(format!("Saved a {} copy: {}", fmt.label(), dest.display())),
-            Err(e) => self.fail(format!("Save as failed: {e}")),
-        }
+        let pw = self.pw();
+        let label = fmt.label();
+        let d2 = dest.clone();
+        let fname = dest.file_name().unwrap_or_default().to_string_lossy().to_string();
+        self.spawn_job(&format!("Converting to {label}"), &fname, self.entries.iter().map(|e| e.size).sum(), self.entries.iter().filter(|e| !e.is_dir).count(), move || {
+            JobOut::Msg(archive::convert(&cur, &pw, &d2, fmt).map(|_| format!("Saved a {label} copy: {}", d2.display())).map_err(|e| format!("Save as failed: {e}")))
+        });
     }
 
     fn split(&mut self, mb: u64) {
-        let Some(p) = self.source.clone() else { return };
-        match archive::split(&p, mb) {
-            Ok(n) => self.ok(format!("Split into {n} part(s) next to the original")),
-            Err(e) => self.fail(e),
+        if self.busy() {
+            return;
         }
+        let Some(p) = self.source.clone() else { return };
+        self.spawn_job("Splitting archive", "Writing numbered parts", 0, 0, move || {
+            JobOut::Msg(archive::split(&p, mb).map(|n| format!("Split into {n} part(s) next to the original")))
+        });
     }
-
     /// Shows the small pop-up windows (password, split size, delete confirmation, settings…).
     fn dialogs(&mut self, ctx: &egui::Context) {
         if self.dialog == Dialog::None {
             return;
         }
         let d = self.dialog;
+        if let Dialog::Extract(selected_only) = d {
+            let mut open = true;
+            let mut start = false;
+            egui::Window::new("Extract files").open(&mut open).collapsible(false).resizable(false)
+                .default_width(510.0).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                    ui.label("Destination folder:");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.extract_destination).desired_width(390.0));
+                        if ui.button("Browse...").clicked() {
+                            let mut picker = rfd::FileDialog::new().set_title("Extract to...");
+                            if !self.extract_destination.is_empty() { picker = picker.set_directory(&self.extract_destination); }
+                            if let Some(dir) = picker.pick_folder() { self.extract_destination = dir.to_string_lossy().to_string(); }
+                        }
+                    });
+                    if !self.destinations.is_empty() {
+                        egui::ComboBox::from_id_salt("recent_destinations").selected_text("Recent destinations").width(440.0).show_ui(ui, |ui| {
+                            for dir in &self.destinations {
+                                if ui.selectable_label(false, dir.display().to_string()).clicked() {
+                                    self.extract_destination = dir.to_string_lossy().to_string();
+                                }
+                            }
+                        });
+                    }
+                    ui.add_space(8.0);
+                    ui.label("When a filename already exists:");
+                    for policy in extraction::Conflict::ALL {
+                        ui.radio_value(&mut self.extract_policy, policy, policy.label());
+                    }
+                    ui.checkbox(&mut self.extract_open, "Open destination folder when finished");
+                    ui.add_space(8.0);
+                    ui.add(egui::Label::new("Free space is checked before decoding. Files are staged in the destination; incomplete temporary files are removed on cancellation or failure. Completed replacements cannot be undone.").wrap());
+                    ui.add(egui::Label::new("Required space uses the sizes reported by the archive. Some formats do not report sizes; unexpected disk-full errors are still reported.").wrap());
+                    start = ui.add_enabled(self.job.is_none() && !self.extract_destination.trim().is_empty(), egui::Button::new("Extract")).clicked();
+                });
+            if !open { self.dialog = Dialog::None; }
+            if start {
+                if let Some(path) = self.path.clone() {
+                    let selected = if selected_only { self.selected.iter().cloned().collect() } else { vec![] };
+                    let dest = PathBuf::from(self.extract_destination.trim());
+                    self.dialog = Dialog::None;
+                    self.extract_to(path, dest, selected, selected_only);
+                }
+            }
+            return;
+        }
+        if d == Dialog::Help {
+            let mut open = true;
+            egui::Window::new("Help").open(&mut open).default_width(730.0).resizable(true)
+                .collapsible(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                    egui::ScrollArea::both().max_height(480.0).show(ui, |ui| {
+                        ui.label("Open an archive, select files or folders, then Extract. Drag and drop works too.");
+                        ui.label("Extraction offers Skip (default), Replace or Rename for conflicts, recent destinations, and Open folder when finished. Open destination is also available after success.");
+                        ui.label("Free space is checked against reported sizes before decoding. Files are staged in the destination so incomplete files can be removed on errors or cancellation; completed replacements cannot be undone.");
+                        ui.label("Double-click extracts only the chosen file and opens its default app. View previews text and images.");
+                        ui.add_space(10.0);
+                        ui.heading("Supported formats");
+                        ui.label("Read includes browsing and extraction. Edit means add, delete, rename and create folders.");
+                        ui.add_space(6.0);
+                        egui::Grid::new("format_support").striped(true).spacing([16.0, 8.0]).show(ui, |ui| {
+                            for title in ["Format", "Read", "Edit", "Notes"] {
+                                ui.strong(title);
+                            }
+                            ui.end_row();
+                            for (format, editable, note) in [
+                                ("ZIP / ZIP-based files", true, "Includes DOCX, XLSX, EPUB, APK and JAR; edit as an archive, not as a document."),
+                                ("RAR", true, "Reads all versions; writes RAR5. Multipart RAR is read-only."),
+                                ("7z", true, "Built in; some unsupported methods need installed 7-Zip."),
+                                ("TAR, TAR.GZ, TAR.BZ2, TAR.XZ, TAR.ZST, TAR.LZ4", true, "Read and edit; Save as can create these formats."),
+                                ("GZ, BZ2, XZ, ZST, LZ4", false, "Single compressed files; extract or convert with Save as."),
+                                ("ISO", false, "ISO9660, Joliet, Rock Ridge and UDF; no mounting required."),
+                                ("CAB, CPIO, AR / DEB", false, "Built-in read-only support."),
+                                ("LHA / LZH, StuffIt", false, "Built-in read-only support."),
+                                ("WIM, DMG, VHD and others", false, "Read requires installed 7-Zip and a format it supports."),
+                            ] {
+                                ui.add_sized(vec2(215.0, 0.0), egui::Label::new(format).wrap());
+                                let mut read = true;
+                                ui.add_enabled(false, egui::Checkbox::without_text(&mut read));
+                                let mut edit = editable;
+                                ui.add_enabled(false, egui::Checkbox::without_text(&mut edit));
+                                ui.add_sized(vec2(330.0, 0.0), egui::Label::new(note).wrap());
+                                ui.end_row();
+                            }
+                        });
+                        ui.add_space(10.0);
+                        ui.label("Encryption creation: ZIP and RAR only. Passwords are requested when needed; Test runs only when chosen.");
+                        ui.label("Save as: ZIP, RAR, 7z and TAR variants. Editing ZIP-based documents can invalidate their application-specific structure or signatures.");
+                        ui.label("Shortcuts: Ctrl+S Save | Ctrl+Shift+S Save as | Ctrl+Z Undo | Ctrl+Y Redo | F2 Rename | Del Delete");
+                    });
+                });
+            if !open { self.dialog = Dialog::None; }
+            return;
+        }
         if d == Dialog::ConfirmClose {
             let mut act = 0;
             egui::Window::new("Unsaved changes").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
@@ -731,7 +1419,7 @@ impl App {
             Dialog::SaveAs => "Save as",
             Dialog::Rename => "Rename",
             Dialog::NewFolder => "New folder",
-            Dialog::ConfirmClose | Dialog::None => "",
+            Dialog::Extract(_) | Dialog::Help | Dialog::ConfirmClose | Dialog::None => "",
         };
         let (mut go, mut cancel, mut theme) = (false, false, false);
         egui::Window::new(title).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
@@ -777,7 +1465,7 @@ impl App {
                     ui.add_space(8.0);
                     ui.label(RichText::new(format!("Zipper-R {} · free & open source", env!("CARGO_PKG_VERSION"))).color(muted()));
                 }
-                Dialog::ConfirmClose | Dialog::None => {}
+                Dialog::Extract(_) | Dialog::Help | Dialog::ConfirmClose | Dialog::None => {}
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -798,24 +1486,7 @@ impl App {
         if go {
             self.dialog = Dialog::None;
             match d {
-                Dialog::Password(act) => {
-                    self.password = self.in1.clone();
-                    match act {
-                        Act::Open => {
-                            if let Some(p) = self.pending_open.take() {
-                                let pw = self.in1.clone();
-                                self.open_pw(p, pw);
-                            }
-                        }
-                        Act::Extract(s) => self.extract(s),
-                        Act::Test => self.test(),
-                        Act::View => self.view(ctx),
-                        Act::Unlock => {
-                            self.test_blocked = false;
-                            self.test();
-                        }
-                    }
-                }
+                Dialog::Password(act) => self.submit_password(act, ctx),
                 Dialog::SetPassword => {
                     if self.in1.is_empty() || self.in1 != self.in2 {
                         self.fail("Passwords are empty or don't match".into());
@@ -832,7 +1503,7 @@ impl App {
                 Dialog::SaveAs => self.do_save_as(),
                 Dialog::Rename => self.do_rename(),
                 Dialog::NewFolder => self.do_new_folder(),
-                Dialog::Settings | Dialog::ConfirmClose | Dialog::None => {}
+                Dialog::Settings | Dialog::Extract(_) | Dialog::Help | Dialog::ConfirmClose | Dialog::None => {}
             }
         }
     }
@@ -921,7 +1592,8 @@ impl App {
 
 
 fn tool(ui: &mut egui::Ui, icon: Icon, color: Color32, label: &str, enabled: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(74.0, 66.0), Sense::click());
+    let width = ((ui.ctx().content_rect().width() - 150.0) / 15.0).clamp(64.0, 74.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 66.0), Sense::click());
     if enabled && resp.hovered() {
         ui.painter().rect_filled(rect, 6.0, soft());
     }
@@ -1083,6 +1755,13 @@ impl eframe::App for App {
             }
         }
 
+        if self.frames == 5 && std::env::args().any(|a| a == "--demo-extract") {
+            if let (Some(p), Some(i)) = (self.path.clone(), std::env::args().position(|a| a == "--demo-extract")) {
+                if let Some(d) = std::env::args().nth(i + 1) {
+                    self.extract_to(p, PathBuf::from(d), vec![], false);
+                }
+            }
+        }
         if self.frames == 5 && std::env::args().any(|a| a == "--preview-first") {
             let target = self.entries.iter().find(|e| !e.is_dir && e.path.ends_with(".txt")).map(|e| e.path.clone());
             if let Some(t) = target {
@@ -1110,6 +1789,7 @@ impl eframe::App for App {
         };
         let row_count = rows.len();
         let dirty = self.dirty();
+        let busy_line = self.job_line();
         let enc_any = archive::is_encrypted(&self.entries) || self.force_locked;
         let (k_z, k_y, k_s, k_shift) = ctx.input(|i| {
             let c = i.modifiers.command;
@@ -1144,10 +1824,6 @@ impl eframe::App for App {
                     ui.painter().rect_filled(r, 6.0, BLUE);
                     ui.painter().text(r.center(), Align2::CENTER_CENTER, "Z", FontId::proportional(15.0), Color32::WHITE);
                     ui.label(RichText::new("Zipper-R").strong().size(15.0).color(Color32::WHITE));
-                    if let Some(n) = &fname {
-                        let shown: String = if n.chars().count() > 60 { format!("{}…", n.chars().take(58).collect::<String>()) } else { n.clone() };
-                        ui.label(RichText::new(shown).size(13.0).color(Color32::from_gray(170)));
-                    }
                     if enc_any {
                         egui::Frame::new().fill(Color32::from_rgb(59, 35, 110)).corner_radius(10.0).inner_margin(egui::Margin::symmetric(8, 2)).show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -1220,10 +1896,16 @@ impl eframe::App for App {
         if flip_theme {
             self.toggle_dark(&ctx);
         }
+        self.poll_job(&ctx);
+        Self::progress_window(&mut self.job, &ctx);
 
         // ---- close warning
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.dirty() && !self.quit {
+            if let Some(j) = &mut self.job {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                j.background = false;
+                self.fail("An operation is running. Cancel it or minimize the window to keep it working.".into());
+            } else if self.dirty() && !self.quit {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.dialog = Dialog::ConfirmClose;
             } else {
@@ -1273,6 +1955,27 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(bg()).stroke(Stroke::new(1.0, ln())).inner_margin(egui::Margin::symmetric(16, 11)))
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
+                    let busy_now = busy_line.is_some();
+                    if let Some((text, frac, known)) = &busy_line {
+                        ui.spinner();
+                        ui.label(RichText::new(text).strong().color(ink()));
+                        if let Some(j) = &mut self.job {
+                            if ui.small_button("Show progress").clicked() { j.background = false; }
+                            if ui.add_enabled(!j.progress.cancel.is_cancelled(), egui::Button::new("Cancel").small()).clicked() { j.progress.cancel.cancel(); }
+                        }
+                        ui.add_space(8.0);
+                        let (rect, _) = ui.allocate_exact_size(vec2(120.0, 8.0), Sense::hover());
+                        ui.painter().rect_filled(rect, 4.0, soft());
+                        if *known {
+                            ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2((rect.width() * frac).max(6.0), rect.height())), 4.0, BLUE);
+                        } else {
+                            let t = ui.input(|i| i.time) as f32;
+                            let w = rect.width() * 0.3;
+                            let x = rect.left() + ((t * 0.7) % 1.0) * (rect.width() - w);
+                            ui.painter().rect_filled(Rect::from_min_size(pos2(x, rect.top()), vec2(w, rect.height())), 4.0, BLUE);
+                        }
+                    }
+                    if !busy_now {
                     if sel_count > 0 {
                         ui.label(RichText::new(format!("{sel_count} of {row_count} items")).strong().color(ink()));
                         ui.label(RichText::new(format!("in this folder · {} selected", human(sel_size))).color(muted()));
@@ -1285,16 +1988,26 @@ impl eframe::App for App {
                         let col = if self.error { RED } else { Color32::from_rgb(22, 163, 74) };
                         let (r, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
                         ui.painter().circle_filled(r.center(), 3.0, col);
-                        ui.label(RichText::new(&self.status).color(col));
+                        let reserved = if self.last_destination.is_some() { 370.0 } else { 215.0 };
+                        ui.add_sized(vec2((ui.available_width() - reserved).max(0.0), 20.0),
+                            egui::Label::new(RichText::new(&self.status).color(col)).truncate()).on_hover_text(&self.status);
                     } else if let Some(n) = &fname {
                         let (r, _) = ui.allocate_exact_size(vec2(14.0, 16.0), Sense::hover());
                         icons::draw(ui.painter(), Icon::Download, r.center(), 12.0, muted());
                         let loc = parent_name.clone().unwrap_or_default();
                         ui.label(RichText::new(format!("{loc} › {n}")).size(12.0).color(muted()));
                     }
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if btn(ui, 200.0, "Extract selected", Some(Icon::Download), BLUE, Color32::WHITE, has && sel_count > 0) {
                             self.extract(true);
+                        }
+                        if !busy_now {
+                            if let Some(dir) = self.last_destination.clone() {
+                                if ui.button("Open destination").clicked() {
+                                    if let Err(e) = launch_folder(&dir) { self.fail(format!("Could not open destination: {e}")); }
+                                }
+                            }
                         }
                     });
                 });
@@ -1313,6 +2026,9 @@ impl eframe::App for App {
                         ui.painter().rect_filled(r, 0.0, ln());
                         ui.add_space(6.0);
                     };
+                    if tool(ui, Icon::Folder, BLUE, "Open", self.job.is_none()) {
+                        self.pick_open(None);
+                    }
                     if tool(ui, Icon::Add, Color32::from_rgb(79, 70, 229), "Add", has) {
                         self.add();
                     }
@@ -1345,9 +2061,6 @@ impl eframe::App for App {
                         self.in1 = "10".into();
                         self.dialog = Dialog::Split;
                     }
-                    if tool(ui, Icon::Share, ink(), "Share", has) {
-                        self.fail("Sharing isn't available yet".into());
-                    }
                     sep(ui);
                     if tool(ui, Icon::Save, if dirty { BLUE } else { ink() }, "Save", has && dirty) {
                         self.save();
@@ -1364,7 +2077,7 @@ impl eframe::App for App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                         if tool(ui, Icon::Help, ink(), "Help", true) {
-                            self.ok("Open an archive, pick items, then Extract. Drag & drop works too.".into());
+                            self.dialog = Dialog::Help;
                         }
                         if tool(ui, Icon::Gear, ink(), "Settings", true) {
                             self.dialog = Dialog::Settings;
@@ -1401,21 +2114,26 @@ impl eframe::App for App {
                     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(12.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
                     let mut jump: Option<usize> = None;
                     let root = fname.clone().unwrap_or_else(|| "No archive open".into());
-                    let last = self.cwd.len();
-                    let col = |i: usize| if i == last { ink() } else { ink() };
-                    let root_shown: String = if root.chars().count() > 36 { format!("{}…", root.chars().take(34).collect::<String>()) } else { root.clone() };
-                    let (dr, _) = c.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                    icons::draw(c.painter(), Icon::Doc, dr.center(), 14.0, muted());
-                    if c.add(egui::Label::new(RichText::new(&root_shown).size(13.0).color(col(0))).sense(Sense::click())).clicked() {
-                        jump = Some(0);
-                    }
-                    for (i, part) in self.cwd.iter().enumerate() {
-                        let (cr, _) = c.allocate_exact_size(vec2(12.0, 14.0), Sense::hover());
-                        icons::draw(c.painter(), Icon::Chevron, cr.center(), 12.0, muted());
-                        if c.add(egui::Label::new(RichText::new(part).size(13.0).color(col(i + 1))).sense(Sense::click())).clicked() {
-                            jump = Some(i + 1);
-                        }
-                    }
+                    c.set_clip_rect(rect.shrink(1.0));
+                    egui::ScrollArea::horizontal().id_salt("archive_breadcrumb")
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .auto_shrink([false, false]).show(&mut c, |c| {
+                            c.horizontal(|c| {
+                                c.set_height(38.0);
+                                let (dr, _) = c.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                                icons::draw(c.painter(), Icon::Doc, dr.center(), 14.0, muted());
+                                if c.add(egui::Label::new(RichText::new(&root).size(13.0).color(ink())).extend().sense(Sense::click())).on_hover_text(&root).clicked() {
+                                    jump = Some(0);
+                                }
+                                for (i, part) in self.cwd.iter().enumerate() {
+                                    let (cr, _) = c.allocate_exact_size(vec2(12.0, 14.0), Sense::hover());
+                                    icons::draw(c.painter(), Icon::Chevron, cr.center(), 12.0, muted());
+                                    if c.add(egui::Label::new(RichText::new(part).size(13.0).color(ink())).extend().sense(Sense::click())).clicked() {
+                                        jump = Some(i + 1);
+                                    }
+                                }
+                            });
+                        });
                     if let Some(n) = jump {
                         let t = self.cwd[..n].to_vec();
                         self.goto(t);
@@ -1441,7 +2159,7 @@ impl eframe::App for App {
                         icons::draw(ui.painter(), Icon::Lock, r.center(), 14.0, PURPLE);
                         ui.add_space(6.0);
                         ui.label(RichText::new("This archive is password-protected.").strong().color(purple_d()));
-                        let rest = if self.test_blocked { "Enter the password to test or extract files. The last test stopped because no password was given." } else { "Enter the password to test or extract files." };
+                        let rest = "You will be asked when you extract or preview files.";
                         ui.label(RichText::new(rest).color(purple_d()));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let (xr, xresp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
@@ -1712,7 +2430,7 @@ impl eframe::App for App {
             ui.painter().hline(hr.x_range(), hr.bottom(), Stroke::new(1.0, ln()));
 
             if rows.is_empty() {
-                let msg = if has { "Nothing here" } else { "Drop an archive here, or press Open\nzip · rar · 7z · tar · gz · bz2 · xz · zst · lz4" };
+                let msg = if has { "Nothing here" } else { "Drop an archive here, or press Open\nzip · rar · 7z · iso · tar · gz · cab · cpio · lzh" };
                 let r = ui.available_rect_before_wrap();
                 ui.painter().text(r.center() - vec2(0.0, 40.0), Align2::CENTER_CENTER, msg, FontId::proportional(17.0), muted());
                 if !has {
@@ -1778,7 +2496,8 @@ impl eframe::App for App {
                     if resp.double_clicked() && r.is_dir {
                         opened = Some(r.full.clone());
                     } else if resp.double_clicked() {
-                        action = 1;
+                        clicked = Some((r.full.clone(), false));
+                        action = 5;
                     }
                     if resp.drag_started() {
                         drag_req = Some(r.full.clone());
@@ -1842,6 +2561,7 @@ impl eframe::App for App {
                 2 => self.open_rename(),
                 3 if !self.selected.is_empty() => self.dialog = Dialog::ConfirmDelete,
                 4 => self.extract(true),
+                5 => self.view_file(&ctx, true),
                 _ => {}
             }
             if let Some(full) = drag_req {
@@ -1892,6 +2612,44 @@ fn app_icon() -> egui::IconData {
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--extract-one") {
+        // test helper: --extract-one <archive> <dest-folder> <entry-path>
+        let t = std::time::Instant::now();
+        let r = archive::extract(&PathBuf::from(&args[i + 1]), &PathBuf::from(&args[i + 2]), &[args[i + 3].clone()], "");
+        println!("extract-one: {:?} in {:?}", r, t.elapsed());
+        return Ok(());
+    }
+    if let Some(i) = args.iter().position(|a| a == "--list") {
+        match archive::list(&PathBuf::from(&args[i + 1]), "") {
+            Ok(v) => {
+                for e in v.iter().filter(|e| !e.is_dir) {
+                    println!("{} | size {} | packed {:?}", e.path, e.size, e.packed);
+                }
+            }
+            Err(e) => println!("ERR {e}"),
+        }
+        return Ok(());
+    }
+    if let Some(i) = args.iter().position(|a| a == "--read") {
+        // test helper: --read <archive> <entry-path> [password]
+        let pw = args.get(i + 3).cloned().unwrap_or_default();
+        let r = archive::read_entry(&PathBuf::from(&args[i + 1]), &args[i + 2], &pw);
+        println!("read: {:?}", r.map(|b| b.len()));
+        return Ok(());
+    }
+    if let Some(i) = args.iter().position(|a| a == "--mkvol") {
+        // test helper: make a multi-part RAR set from a folder  --mkvol <folder> <first.part1.rar>
+        let (dir, first) = (PathBuf::from(&args[i + 1]), PathBuf::from(&args[i + 2]));
+        let ver = match args.get(i + 3).map(|s| s.as_str()) { Some("rar30") => rars::ArchiveVersion::Rar30, Some("rar20") => rars::ArchiveVersion::Rar20, Some("rar15") => rars::ArchiveVersion::Rar15, _ => rars::ArchiveVersion::Rar50 };
+        let mut b = rars::Builder::new(ver).volume_size(Some(60_000));
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let p = e.unwrap().path();
+            b.add_path(&p, p.file_name().unwrap().to_string_lossy().as_bytes()).unwrap();
+        }
+        let r = b.write_volumes_to_path(&first, true, &rars::WriterResources::default(), None);
+        println!("{:?}", r);
+        return Ok(());
+    }
     if let Some(i) = args.iter().position(|a| a == "--selftest") {
         let (src, dest) = (PathBuf::from(&args[i + 1]), PathBuf::from(&args[i + 2]));
         println!("list: {:?}", archive::list(&src, "").map(|v| v.iter().map(|e| e.path.clone()).collect::<Vec<_>>()));
@@ -1956,41 +2714,14 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             DARK.store(load_dark() || std::env::args().any(|a| a == "--dark"), std::sync::atomic::Ordering::Relaxed);
             apply_theme(&cc.egui_ctx);
-            let mut app = App {
-                path: None,
-                entries: vec![],
-                cwd: vec![],
-                back: vec![],
-                fwd: vec![],
-                selected: HashSet::new(),
-                filter: String::new(),
-                status: String::new(),
-                error: false,
-                frames: 0,
-                shot,
-                password: String::new(),
-                level_idx: 2,
-                dialog: Dialog::None,
-                in1: String::new(),
-                in2: String::new(),
-                source: None,
-                undo: vec![],
-                redo: vec![],
-                saved_depth: 0,
-                snap_n: 0,
-                fmt_idx: 0,
-                recent: load_recent(),
-                preview: None,
-                quit: false,
-                banner_dismissed: false,
-                test_blocked: false,
-                force_locked: false,
-                pending_open: None,
-                sort_col: 0,
-                sort_asc: true,
-                expanded: HashSet::new(),
-                base: vec![],
-            };
+            let mut app = App::new(shot, load_recent());
+            if let Some(dir) = config_dir() {
+                match std::fs::read_to_string(dir.join("destinations.txt")) {
+                    Ok(text) => app.destinations = text.lines().map(PathBuf::from).filter(|p| p.is_dir()).take(8).collect(),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => app.fail(format!("Could not load recent destinations: {e}")),
+                }
+            }
             if let Some(p) = first {
                 app.open(p);
             }
@@ -1998,6 +2729,13 @@ fn main() -> eframe::Result {
         }),
     )
 }
+
+
+
+
+
+
+
 
 
 

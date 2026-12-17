@@ -11,7 +11,6 @@ pub enum Icon {
     Delete,
     Lock,
     Split,
-    Share,
     Gear,
     Help,
     Monitor,
@@ -80,13 +79,6 @@ pub fn draw(p: &Painter, icon: Icon, c: Pos2, size: f32, color: Color32) {
         Icon::Split => {
             line(&[(-10.0, -9.0), (-1.5, -9.0), (-1.5, 9.0), (-10.0, 9.0)], true);
             line(&[(1.5, -9.0), (10.0, -9.0), (10.0, 9.0), (1.5, 9.0)], true);
-        }
-        Icon::Share => {
-            circle(6.0, -7.0, 3.0);
-            circle(-7.0, 0.0, 3.0);
-            circle(6.0, 7.0, 3.0);
-            line(&[(-4.3, -1.5), (3.5, -5.8)], false);
-            line(&[(-4.3, 1.5), (3.5, 5.8)], false);
         }
         Icon::Gear => {
             circle(0.0, 0.0, 3.5);
