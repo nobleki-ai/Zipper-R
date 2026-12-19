@@ -3598,10 +3598,12 @@ pub fn check_password(p: &Path, entries: &[Entry], pw: &str) -> bool {
 }
 
 /// Name of an archive without its extension(s): `photos.tar.gz` -> `photos`.
+/// Both `/` and `\` count as folder separators, so a Windows-style path such as `C:\x\photos.tar.gz`
+/// gives `photos` on macOS and Linux too (where `\` is otherwise an ordinary character).
 pub fn base_name(p: &Path) -> String {
-    let text = p.to_string_lossy();
-    let n = text
-        .rsplit(|c| c == '/' || c == '\\')
+    let full = p.to_string_lossy();
+    let n = full
+        .rsplit(['/', '\\'])
         .next()
         .unwrap_or_default()
         .to_string();
@@ -3611,10 +3613,10 @@ pub fn base_name(p: &Path) -> String {
             return n[..n.len() - double.len()].to_string();
         }
     }
-    match n.rfind('.') {
-        Some(0) | None => n,
-        Some(dot) => n[..dot].to_string(),
-    }
+    Path::new(&n)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or(n)
 }
 
 #[derive(Clone, Debug, PartialEq)]

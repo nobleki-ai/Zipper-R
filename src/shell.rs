@@ -782,6 +782,16 @@ mod cli_tests {
         );
         assert_eq!(archive::base_name(Path::new("a.zip")), "a");
         assert_eq!(archive::base_name(Path::new("my.backup.7z")), "my.backup");
+        // Folder separators of either kind, on every system.
+        assert_eq!(
+            archive::base_name(Path::new("/home/me/Photos/holiday.TAR.GZ")),
+            "holiday"
+        );
+        assert_eq!(
+            archive::base_name(Path::new(r"D:\Downloads\a.b.zip")),
+            "a.b"
+        );
+        assert_eq!(archive::base_name(Path::new("")), "");
     }
     fn walkdir_names(p: &Path) -> Vec<String> {
         let mut v = vec![];
