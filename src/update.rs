@@ -213,7 +213,7 @@ mod tests {
 
     #[test]
     fn the_version_matches_the_package() {
-        assert_eq!(VERSION, "0.5.0");
+        assert_eq!(VERSION, "0.8.0");
         assert!(REPO_URL.ends_with(REPO));
     }
 }

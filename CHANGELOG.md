@@ -3,9 +3,16 @@
 All notable changes to Zipper-R. The release workflow publishes the section of the tag's version as the release notes,
 so keep the heading format `## [x.y.z] - yyyy-mm-dd`.
 
-## [0.5.0] - 2026-12-19
+## [0.8.0] - 2026-12-19
 
-Numbering continues from the releases already published on GitHub.
+Numbering continues from the v0.7.0 release on GitHub.
+
+### Fixed
+- Linux and macOS: the archive-name helper now understands Windows-style paths (`C:\x\photos.tar.gz` gives `photos`), which fixes the failing tests on those systems.
+- The lint step of CI passes on Linux and macOS: no unused `mut` and no never-read fields on systems without the Windows integration.
+- The version in the program, installer and release workflow matches the release tag again.
+
+## [0.5.0] - 2026-12-19
 
 ### Added
 - **Create archives:** *New* and *Add* open a dialog for ZIP, 7z, TAR.GZ, TAR.XZ and TAR.ZST (name, folder, level, method,

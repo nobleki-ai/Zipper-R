@@ -1,6 +1,6 @@
 ; Zipper-R Windows installer (Inno Setup 6).
 ;
-; Build:  ISCC.exe /DAppVersion=0.5.0 /DSourceExe=..\target\release\zipper-r.exe installer\zipper-r.iss
+; Build:  ISCC.exe /DAppVersion=0.8.0 /DSourceExe=..\target\release\zipper-r.exe installer\zipper-r.iss
 ; (run from the repository root; THIRD-PARTY-NOTICES.txt must exist there, the release workflow generates it)
 ; The release workflow (.github/workflows/release.yml) does this and, when a code-signing
 ; certificate secret is set, also passes /DSign /Ssigntool="..." so the installer, the
@@ -8,7 +8,7 @@
 
 #define AppName "Zipper-R"
 #ifndef AppVersion
-  #define AppVersion "0.5.0"
+  #define AppVersion "0.8.0"
 #endif
 #ifndef SourceExe
   #define SourceExe "..\target\release\zipper-r.exe"

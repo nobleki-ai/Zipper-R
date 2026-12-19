@@ -227,7 +227,10 @@ struct App {
     open_map: std::collections::HashMap<PathBuf, (PathBuf, String, String)>,
     update_idx: Option<usize>,
     last_watch_check: Instant,
+    // Only the Windows-only Settings > Integration section reads these.
+    #[cfg_attr(not(windows), allow(dead_code))]
     shell_menu: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
     shell_assoc: bool,
     limit_msg: String,
     leftovers: Vec<PathBuf>,
@@ -533,10 +536,10 @@ fn main() -> eframe::Result {
         .and_then(|i| args.get(i + 1).cloned());
     // Right-click menu actions: several selected items start several processes; the first one
     // collects them all and the others just hand over their path and exit.
-    let mut cli = shell::parse(&args);
+    let cli = shell::parse(&args);
     #[cfg(windows)]
-    {
-        cli = match cli {
+    let cli = {
+        match cli {
             Some(shell::Cli::Run(v, p)) => match shell::gather(v.flag(), p) {
                 Some(all) => Some(shell::Cli::Run(v, all)),
                 None => return Ok(()),
@@ -546,8 +549,8 @@ fn main() -> eframe::Result {
                 None => return Ok(()),
             },
             other => other,
-        };
-    }
+        }
+    };
     let small = matches!(cli, Some(shell::Cli::Run(..)));
     let mut vb = if small {
         egui::ViewportBuilder::default()
