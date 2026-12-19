@@ -3,6 +3,11 @@
 All notable changes to Zipper-R. The release workflow publishes the section of the tag's version as the release notes,
 so keep the heading format `## [x.y.z] - yyyy-mm-dd`.
 
+## [0.6.0] - 2026-12-19
+
+### Fixed
+- Windows-style paths now resolve archive base names consistently on every supported operating system.
+
 ## [0.5.0] - 2026-12-19
 
 Numbering continues from the releases already published on GitHub.

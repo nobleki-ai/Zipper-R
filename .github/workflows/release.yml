@@ -1,7 +1,7 @@
 name: Release
 
 # Builds Zipper-R for Windows, Linux and macOS and publishes a GitHub Release.
-# Start it by pushing a tag such as  v0.5.0  (or  v0.5.0-rc1  for a test release, which is
+# Start it by pushing a tag such as  v0.6.0  (or  v0.6.0-rc1  for a test release, which is
 # published as a pre-release), or run it by hand from the Actions tab.
 #
 # What a release contains
