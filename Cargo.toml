@@ -1,29 +1,36 @@
 [package]
 name = "zipper"
-version = "0.1.0"
+version = "0.5.0"
 edition = "2024"
 description = "Zipper-R — a small, clean archive manager: open, extract, edit and convert ZIP, RAR, 7z, TAR and more"
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/YOUR-NAME/zipper"
+repository = "https://github.com/nobleki-ai/Zipper-R"
 keywords = ["archive", "zip", "rar", "7z", "egui"]
 categories = ["compression", "gui"]
 
+[[bin]]
+name = "zipper-r"
+path = "src/main.rs"
+
 [dependencies]
-atlas-archive = "26.1.1-a"
-atlas-fs-core = "26.1.1-a"
+# Pre-release and forked crates are pinned to one exact version on purpose. Why each is used, how it
+# is kept safe and what would replace it is written down in docs/dependencies.md.
+atlas-archive = "=26.1.1-a" # CAB, LHA/LZH, StuffIt, cpio and ar readers (no single stable crate covers them)
+atlas-fs-core = "=26.1.1-a" # its I/O layer
 bzip2 = "0.6.1"
 eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "clipboard", "links", "system_fonts", "wayland", "x11"] }
 flate2 = "1.1.11"
 fs2 = "0.4.3"
 tempfile = "3"
+# UDF disc images (Windows ISOs, Blu-ray): hadris is the only pure-Rust UDF reader; still a release candidate
 hadris-udf = { version = "=3.0.0-rc.4", default-features = false, features = ["std", "sync"] }
 hadris-fs = { version = "=3.0.0-rc.4", default-features = false, features = ["std", "sync"] }
 hadris-storage = { version = "=3.0.0-rc.4", default-features = false, features = ["std", "sync"] }
-image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp"] }
 liblzma = "0.4.9"
 lz4_flex = "0.14.2"
-cdfs = { package = "newtua-cdfs", version = "0.2.4-newtua.1" }
+cdfs = { package = "newtua-cdfs", version = "=0.2.4-newtua.1" } # ISO 9660 reader: a maintained fork of `cdfs` with Joliet/Rock Ridge fixes
 rars = { version = "0.13.4", default-features = false, features = ["write", "encryption"] }
 rfd = "0.18.0"
 sevenz-rust2 = "0.28.0"
@@ -32,14 +39,14 @@ zip = { version = "9.9.0", default-features = false, features = ["aes-crypto", "
 zstd = "0.14.5"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 hadris-iso = { version = "=3.0.0-rc.4", default-features = false, features = ["std", "sync", "write"] }
 hadris-udf = { version = "=3.0.0-rc.4", default-features = false, features = ["std", "sync", "write", "bridge"] }
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
@@ -49,3 +56,24 @@ strip = true
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 drag = "2.1.1"
+
+[target.'cfg(windows)'.dependencies.winreg]
+version = "0.55"
+
+[dependencies.hayro]
+version = "0.10"
+
+[dependencies.sha2]
+version = "0.10"
+
+[dependencies.md-5]
+version = "0.10"
+
+[dependencies.crc32fast]
+version = "1"
+
+[dependencies.encoding_rs]
+version = "0.8"
+
+[dependencies.chardetng]
+version = "1"

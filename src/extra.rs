@@ -34,7 +34,10 @@ pub fn list(k: Kind, p: &Path) -> Result<Vec<Entry>, String> {
         .map(|e| Entry {
             path: norm(&e.path),
             size: if e.kind == AKind::Dir { 0 } else { e.size },
-            modified: e.mtime.map(|t| fmt_epoch(t.max(0) as u64)).unwrap_or_default(),
+            modified: e
+                .mtime
+                .map(|t| fmt_epoch(t.max(0) as u64))
+                .unwrap_or_default(),
             is_dir: e.kind == AKind::Dir,
             ..Default::default()
         })
@@ -42,7 +45,13 @@ pub fn list(k: Kind, p: &Path) -> Result<Vec<Entry>, String> {
 }
 
 /// Extracts (or, with `test_only`, just decodes) everything or the chosen paths.
-pub fn extract(k: Kind, p: &Path, dest: &Path, sel: &[String], test_only: bool) -> Result<(), String> {
+pub fn extract(
+    k: Kind,
+    p: &Path,
+    dest: &Path,
+    sel: &[String],
+    test_only: bool,
+) -> Result<(), String> {
     if k == Kind::Iso {
         return iso_extract(p, dest, sel, test_only);
     }
@@ -84,10 +93,8 @@ pub fn extract(k: Kind, p: &Path, dest: &Path, sel: &[String], test_only: bool) 
             continue;
         }
         if e.kind == AKind::Dir {
-            if !test_only {
-                if let Some(rel) = safe_rel(&name) {
-                    std::fs::create_dir_all(dest.join(rel)).map_err(es)?;
-                }
+            if !test_only && let Some(rel) = safe_rel(&name) {
+                std::fs::create_dir_all(dest.join(rel)).map_err(es)?;
             }
             continue;
         }
@@ -117,7 +124,13 @@ pub fn extract(k: Kind, p: &Path, dest: &Path, sel: &[String], test_only: bool) 
                 let Some(c) = &cab else { continue };
                 if folder_cache.as_ref().map(|f| f.0) != Some(folder) {
                     let mut v = Vec::new();
-                    c.decode_folder(&src, folder as usize, &mut progress::CancellableWriter(&mut v), &lim).map_err(es)?;
+                    c.decode_folder(
+                        &src,
+                        folder as usize,
+                        &mut progress::CancellableWriter(&mut v),
+                        &lim,
+                    )
+                    .map_err(es)?;
                     folder_cache = Some((folder, v));
                 }
                 let data = &folder_cache.as_ref().unwrap().1;
@@ -131,7 +144,8 @@ pub fn extract(k: Kind, p: &Path, dest: &Path, sel: &[String], test_only: bool) 
                 if let Some(l) = &lha {
                     l.extract(&src, index as usize, &mut out).map_err(es)?;
                 } else if let Some(s) = &sit {
-                    s.extract(&src, index as usize, &mut out, &lim).map_err(es)?;
+                    s.extract(&src, index as usize, &mut out, &lim)
+                        .map_err(es)?;
                 }
             }
             Data::None | Data::Missing => {}
@@ -148,6 +162,7 @@ fn clean_iso_name(s: &str) -> String {
     s.trim_end_matches('.').to_string()
 }
 
+#[allow(clippy::type_complexity)]
 fn iso_visit<T: cdfs::ISO9660Reader>(
     dir: &cdfs::ISODirectory<T>,
     prefix: &str,
@@ -173,7 +188,9 @@ fn iso_visit<T: cdfs::ISO9660Reader>(
 }
 
 fn iso_list(p: &Path) -> Result<Vec<Entry>, String> {
-    if crate::udf::detected(p)? { return crate::udf::list(p); }
+    if crate::udf::detected(p)? {
+        return crate::udf::list(p);
+    }
     use cdfs::ExtraAttributes;
     let iso = cdfs::ISO9660::new(File::open(p).map_err(es)?).map_err(|e| format!("{e:?}"))?;
     let mut v = vec![];
@@ -182,6 +199,13 @@ fn iso_list(p: &Path) -> Result<Vec<Entry>, String> {
             cdfs::DirectoryEntry::File(f) => (f.size() as u64, false),
             _ => (0, true),
         };
+        progress::check().map_err(es)?;
+        if v.len() % 250 == 0 {
+            progress::note(&format!(
+                "Reading the disc's file list… {} items so far",
+                v.len()
+            ));
+        }
         v.push(Entry {
             path: norm(path),
             size,
@@ -195,7 +219,9 @@ fn iso_list(p: &Path) -> Result<Vec<Entry>, String> {
 }
 
 fn iso_extract(p: &Path, dest: &Path, sel: &[String], test_only: bool) -> Result<(), String> {
-    if crate::udf::detected(p)? { return crate::udf::extract(p, dest, sel, test_only); }
+    if crate::udf::detected(p)? {
+        return crate::udf::extract(p, dest, sel, test_only);
+    }
     let iso = cdfs::ISO9660::new(File::open(p).map_err(es)?).map_err(|e| format!("{e:?}"))?;
     let all = sel.is_empty();
     iso_visit(iso.root(), "", &mut |path, e| {
@@ -205,17 +231,17 @@ fn iso_extract(p: &Path, dest: &Path, sel: &[String], test_only: bool) -> Result
         }
         match e {
             cdfs::DirectoryEntry::Directory(_) => {
-                if !test_only {
-                    if let Some(rel) = safe_rel(&name) {
-                        std::fs::create_dir_all(dest.join(rel)).map_err(es)?;
-                    }
+                if !test_only && let Some(rel) = safe_rel(&name) {
+                    std::fs::create_dir_all(dest.join(rel)).map_err(es)?;
                 }
             }
             cdfs::DirectoryEntry::File(f) => {
                 let mut out: Box<dyn Write> = if test_only {
                     Box::new(std::io::sink())
                 } else {
-                    let Some(rel) = safe_rel(&name) else { return Ok(()) };
+                    let Some(rel) = safe_rel(&name) else {
+                        return Ok(());
+                    };
                     let path = dest.join(rel);
                     if let Some(par) = path.parent() {
                         std::fs::create_dir_all(par).map_err(es)?;
@@ -239,4 +265,3 @@ fn iso_extract(p: &Path, dest: &Path, sel: &[String], test_only: bool) -> Result
         Ok(())
     })
 }
-

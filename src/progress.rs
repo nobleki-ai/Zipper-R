@@ -1,7 +1,79 @@
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Every safety-limit error starts with this, so the window can offer "Allow once".
+pub const LIMIT_MARK: &str = "Stopped for safety";
+pub const DEFAULT_RATIO: u64 = 1000;
+/// Small files may legitimately compress 1000:1 (a file of zeros), so the ratio only applies above this.
+const MIN_RATIO_BYTES: u64 = 10 * 1024 * 1024;
+const MIN_OVERSHOOT: u64 = 64 * 1024;
+static LIMITS_ON: AtomicBool = AtomicBool::new(true);
+static MAX_RATIO: AtomicU64 = AtomicU64::new(DEFAULT_RATIO);
+static ALLOW_ONCE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_limits(on: bool, ratio: u64) {
+    LIMITS_ON.store(on, Ordering::Relaxed);
+    MAX_RATIO.store(ratio.max(2), Ordering::Relaxed);
+}
+
+/// Switches the limits off until the running operation ends (see `clear_allow_once`).
+pub fn allow_once() {
+    ALLOW_ONCE.store(true, Ordering::Relaxed);
+}
+
+pub fn clear_allow_once() {
+    ALLOW_ONCE.store(false, Ordering::Relaxed);
+}
+
+fn active_ratio() -> Option<u64> {
+    (LIMITS_ON.load(Ordering::Relaxed) && !ALLOW_ONCE.load(Ordering::Relaxed))
+        .then(|| MAX_RATIO.load(Ordering::Relaxed))
+}
+
+fn mb(n: u64) -> String {
+    format!("{:.1} MB", n as f64 / 1_048_576.0)
+}
+
+/// Stops an extraction whose real output is far larger than the archive claimed (a zip bomb).
+pub fn check_expansion(
+    name: &str,
+    reported: u64,
+    written: u64,
+    packed: Option<u64>,
+) -> io::Result<()> {
+    let Some(ratio) = active_ratio() else {
+        return Ok(());
+    };
+    if reported > 0 && written > reported + reported / 10 && written - reported > MIN_OVERSHOOT {
+        return Err(io::Error::other(format!(
+            "{LIMIT_MARK}: \"{name}\" is bigger than the archive says ({} reported, {} written so far). It may be a zip bomb.",
+            mb(reported),
+            mb(written)
+        )));
+    }
+    if let Some(p) = packed
+        && written >= MIN_RATIO_BYTES
+        && written / p.max(1) > ratio
+    {
+        return Err(io::Error::other(format!(
+            "{LIMIT_MARK}: \"{name}\" expands more than {ratio}:1 ({} stored as {}). It may be a zip bomb.",
+            mb(written),
+            mb(p)
+        )));
+    }
+    Ok(())
+}
+
+/// Tells the running operation how big each file is when stored, for the ratio limit.
+pub fn set_packed(items: impl IntoIterator<Item = (String, u64)>) {
+    if let Some(c) = current() {
+        *c.packed.lock().expect("progress lock poisoned") = items.into_iter().collect();
+    }
+}
 
 #[derive(Clone)]
 pub struct Snapshot {
@@ -40,12 +112,14 @@ impl Snapshot {
 pub struct Control {
     pub cancel: rars::ReadCancellation,
     state: Mutex<Snapshot>,
+    packed: Mutex<HashMap<String, u64>>,
 }
 
 impl Control {
     pub fn new(phase: &str, total: u64, files: usize) -> Arc<Self> {
         Arc::new(Self {
             cancel: rars::ReadCancellation::new(),
+            packed: Mutex::new(HashMap::new()),
             state: Mutex::new(Snapshot {
                 phase: phase.into(),
                 total,
@@ -188,11 +262,19 @@ pub struct TrackedWriter<W> {
     size: u64,
     done: u64,
     finished: bool,
+    packed: Option<u64>,
 }
 
 impl<W: Write> TrackedWriter<W> {
     pub fn new(inner: W, name: &str, size: u64) -> Self {
         let control = current();
+        let packed = control.as_ref().and_then(|c| {
+            c.packed
+                .lock()
+                .expect("progress lock poisoned")
+                .get(name)
+                .copied()
+        });
         if let Some(c) = &control {
             c.advance(name, size, 0, 0);
         }
@@ -203,6 +285,7 @@ impl<W: Write> TrackedWriter<W> {
             size,
             done: 0,
             finished: false,
+            packed,
         }
     }
 }
@@ -217,6 +300,8 @@ impl<W: Write> Write for TrackedWriter<W> {
         if let Some(c) = &self.control {
             c.advance(&self.name, self.size, self.done, n as u64);
         }
+        over_cap(&self.name, self.done)?;
+        check_expansion(&self.name, self.size, self.done, self.packed)?;
         Ok(n)
     }
 
@@ -418,5 +503,94 @@ mod tests {
         assert!((5.9..6.5).contains(&eta));
         c.state.lock().unwrap().done = 100;
         assert_eq!(c.snapshot().remaining(), Some(Duration::ZERO));
+    }
+}
+
+/// Discards data of files that were not asked for (e.g. earlier files of a solid archive,
+/// which must be decoded to reach the wanted one) while keeping the progress window alive.
+pub struct SkipWriter {
+    control: Option<Arc<Control>>,
+    label: String,
+    size: u64,
+    done: u64,
+    last: Instant,
+}
+
+impl SkipWriter {
+    pub fn new(name: &str, size: u64) -> Self {
+        let control = current();
+        let label = format!("Reading past: {name}");
+        if let Some(c) = &control {
+            c.advance(&label, size, 0, 0);
+        }
+        Self {
+            control,
+            label,
+            size,
+            done: 0,
+            last: Instant::now(),
+        }
+    }
+}
+
+impl Write for SkipWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(c) = &self.control {
+            c.check()?;
+            self.done += buf.len() as u64;
+            if self.last.elapsed() >= Duration::from_millis(100) {
+                c.advance(&self.label, self.size, self.done, 0);
+                self.last = Instant::now();
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+thread_local! {
+    static OUTPUT_CAP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `work`, failing any single file that writes more than `cap` bytes (used by previews).
+pub fn with_output_cap<T>(cap: u64, work: impl FnOnce() -> T) -> T {
+    let old = OUTPUT_CAP.with(|c| c.replace(Some(cap)));
+    let r = work();
+    OUTPUT_CAP.with(|c| c.set(old));
+    r
+}
+
+fn over_cap(name: &str, written: u64) -> io::Result<()> {
+    match OUTPUT_CAP.with(|c| c.get()) {
+        Some(cap) if written > cap => Err(io::Error::other(format!(
+            "\"{name}\" is too large to preview (limit {} MB) — extract it instead",
+            cap / (1024 * 1024)
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Shows a line of status in the progress window (e.g. while a big file list is being read).
+pub fn note(text: &str) {
+    if let Some(c) = current() {
+        let mut s = c.state.lock().expect("progress lock poisoned");
+        s.file = text.into();
+        s.file_total = 0;
+        s.file_done = 0;
+    }
+}
+
+/// Overall status for work made of several steps (e.g. archives in a batch).
+pub fn overall(phase: &str, files: usize, finished: usize) {
+    if let Some(c) = current() {
+        let mut s = c.state.lock().expect("progress lock poisoned");
+        s.phase = phase.into();
+        s.files = files;
+        s.finished = finished;
+        s.total = 0;
+        s.done = 0;
     }
 }

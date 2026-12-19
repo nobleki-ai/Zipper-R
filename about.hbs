@@ -1,0 +1,30 @@
+Zipper-R — third-party notices
+==============================
+
+Zipper-R itself is free software under the MIT licence (see LICENSE).
+It is built from the open-source packages listed below. For each package this
+file gives its name, version and licence, and then the full text of every
+licence that is used.
+
+PACKAGES
+--------
+{{#each licenses}}{{#each used_by}}{{crate.name}} {{crate.version}} — {{../name}}{{#if crate.repository}}  <{{crate.repository}}>{{/if}}
+{{/each}}{{/each}}
+
+LICENCES
+--------
+{{#each overview}}{{name}}: {{count}} package(s)
+{{/each}}
+
+{{#each licenses}}
+================================================================================
+{{name}}  ({{id}})
+================================================================================
+
+Used by:
+{{#each used_by}}  - {{crate.name}} {{crate.version}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

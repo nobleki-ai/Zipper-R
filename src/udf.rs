@@ -67,6 +67,12 @@ fn entries(disc: &Disc) -> Result<Vec<Entry>, String> {
             if is_dir {
                 pending.push((path.clone(), depth + 1));
             }
+            if entries.len() % 250 == 0 {
+                progress::note(&format!(
+                    "Reading the disc's file list… {} items so far",
+                    entries.len()
+                ));
+            }
             entries.push(Entry {
                 path: path.trim_start_matches('/').into(),
                 size: if is_dir { 0 } else { meta.len() },

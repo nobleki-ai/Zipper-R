@@ -22,6 +22,51 @@ impl Conflict {
     }
 }
 
+// ---- Mark of the Web ---------------------------------------------------------------------
+// Files downloaded from the internet carry a hidden "Zone.Identifier" stream (Windows). Like
+// Windows' own zip tool, files taken out of such an archive get the same mark, so SmartScreen
+// and Office Protected View still treat them with care.
+
+static MOTW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_motw(on: bool) {
+    MOTW.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn motw_enabled() -> bool {
+    MOTW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn zone_stream(path: &Path) -> std::ffi::OsString {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(":Zone.Identifier");
+    s
+}
+
+/// The archive's Zone.Identifier contents, when it was downloaded and the setting is on.
+pub fn read_zone(archive: &Path) -> Option<Vec<u8>> {
+    if !cfg!(windows) || !motw_enabled() {
+        return None;
+    }
+    std::fs::read(zone_stream(archive))
+        .ok()
+        .filter(|z| !z.is_empty())
+}
+
+/// Copies the mark onto an extracted file. A file system without streams (FAT) just stays unmarked.
+pub fn mark_file(zone: &[u8], target: &Path) {
+    if cfg!(windows) {
+        let _ = std::fs::write(zone_stream(target), zone);
+    }
+}
+
+/// Marks `target` the way `archive` is marked (used for files opened by double-click).
+pub fn copy_zone(archive: &Path, target: &Path) {
+    if let Some(z) = read_zone(archive) {
+        mark_file(&z, target);
+    }
+}
+
 pub struct Report {
     pub destination: PathBuf,
     pub written: usize,
@@ -85,13 +130,13 @@ fn checked_target(root: &Path, rel: &Path) -> Result<PathBuf, String> {
             return Err("Unsafe destination path".into());
         }
         path.push(component);
-        if let Some(meta) = metadata(&path)? {
-            if linked(&meta) {
-                return Err(format!(
-                    "Extraction through a link is not allowed: {}",
-                    path.display()
-                ));
-            }
+        if let Some(meta) = metadata(&path)?
+            && linked(&meta)
+        {
+            return Err(format!(
+                "Extraction through a link is not allowed: {}",
+                path.display()
+            ));
         }
     }
     Ok(path)
@@ -240,6 +285,13 @@ pub fn run(
             );
         }
     }
+    progress::set_packed(
+        chosen
+            .iter()
+            .filter(|e| !e.is_dir)
+            .filter_map(|e| e.packed.map(|p| (e.path.clone(), p))),
+    );
+    let zone = read_zone(archive_path);
     let stage = tempfile::Builder::new()
         .prefix(".zipper-extract-")
         .tempdir_in(&root)
@@ -292,10 +344,15 @@ pub fn run(
                 }
                 if policy == Conflict::Skip && metadata(&target)?.is_some() {
                     skipped += 1;
-                } else if publish_file(stage.path().join(&rel), &target, policy)? {
-                    written += 1;
                 } else {
-                    skipped += 1;
+                    if let Some(z) = &zone {
+                        mark_file(z, &stage.path().join(&rel));
+                    }
+                    if publish_file(stage.path().join(&rel), &target, policy)? {
+                        written += 1;
+                    } else {
+                        skipped += 1;
+                    }
                 }
                 progress::finish_file();
             }
@@ -479,4 +536,443 @@ mod tests {
         assert_eq!(std::fs::read(dest.join("readme.txt")).unwrap(), b"original");
         assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
     }
+
+    fn zip_with(path: &Path, name: &str, data: &[u8], method: zip::CompressionMethod) {
+        let mut w = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        w.start_file(
+            name.to_string(),
+            zip::write::SimpleFileOptions::default().compression_method(method),
+        )
+        .unwrap();
+        io::Write::write_all(&mut w, data).unwrap();
+        w.finish().unwrap();
+    }
+
+    fn run_all(archive_path: &Path, dest: &Path) -> Result<Report, String> {
+        let entries = archive::list(archive_path, "").unwrap();
+        let control = progress::Control::new("Extracting", 0, 1);
+        progress::run(control, || {
+            run(archive_path, dest, &[], "", &entries, Conflict::Replace)
+        })
+    }
+
+    #[test]
+    fn expansion_bomb_is_stopped_and_can_be_allowed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let bomb = dir.path().join("bomb.zip");
+        // 24 MB of zeros stored as a few KB of bzip2: a ratio far above 1000:1.
+        zip_with(
+            &bomb,
+            "zeros.bin",
+            &vec![0u8; 24 * 1024 * 1024],
+            zip::CompressionMethod::Bzip2,
+        );
+        let packed = std::fs::metadata(&bomb).unwrap().len();
+        assert!(
+            24 * 1024 * 1024 / packed > progress::DEFAULT_RATIO,
+            "test archive is a real bomb ({packed} bytes)"
+        );
+        let out = dir.path().join("out");
+        let err = run_all(&bomb, &out)
+            .err()
+            .expect("the bomb must be stopped");
+        assert!(
+            err.contains(progress::LIMIT_MARK) && err.contains("zeros.bin"),
+            "{err}"
+        );
+        assert!(
+            out.read_dir().unwrap().next().is_none(),
+            "nothing half-written is left in the destination"
+        );
+        // "Allow once" lets the same archive through; afterwards the limit is back.
+        progress::allow_once();
+        let ok = run_all(&bomb, &out);
+        progress::clear_allow_once();
+        assert_eq!(ok.unwrap().written, 1);
+        assert!(run_all(&bomb, &dir.path().join("again")).is_err());
+    }
+
+    #[test]
+    fn output_far_beyond_the_reported_size_is_stopped() {
+        assert!(progress::check_expansion("f.bin", 1000, 1050, None).is_ok());
+        assert!(
+            progress::check_expansion("f.bin", 10_000_000, 11_000_000, None).is_ok(),
+            "exactly 10% over is fine"
+        );
+        let e = progress::check_expansion("f.bin", 10_000_000, 11_500_000, None)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(progress::LIMIT_MARK), "{e}");
+        assert!(
+            progress::check_expansion("f.bin", 0, 50_000_000, None).is_ok(),
+            "unknown sizes are left to the ratio check"
+        );
+        assert!(progress::check_expansion("f.bin", 0, 50_000_000, Some(10_000)).is_err());
+        assert!(
+            progress::check_expansion("small.bin", 0, 1_000_000, Some(100)).is_ok(),
+            "tiny files are never flagged"
+        );
+    }
+
+    #[test]
+    fn preview_refuses_files_larger_than_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("big.zip");
+        zip_with(
+            &p,
+            "big.txt",
+            &vec![b'a'; 3 * 1024 * 1024],
+            zip::CompressionMethod::Deflated,
+        );
+        let err = archive::read_entry_capped(&p, "big.txt", "", 1024 * 1024).unwrap_err();
+        assert!(err.contains("too large to preview"), "{err}");
+        assert_eq!(
+            archive::read_entry_capped(&p, "big.txt", "", 4 * 1024 * 1024)
+                .unwrap()
+                .len(),
+            3 * 1024 * 1024
+        );
+        assert_eq!(archive::MAX_PREVIEW_TEXT, 20 * 1024 * 1024);
+        assert_eq!(archive::MAX_PREVIEW_IMAGE, 50 * 1024 * 1024);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn zone_identifier_is_copied_to_extracted_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("downloaded.zip");
+        zip_with(
+            &p,
+            "inside/a.txt",
+            b"hello",
+            zip::CompressionMethod::Deflated,
+        );
+        let zone = b"[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://example.test/\r\n";
+        std::fs::write(zone_stream(&p), zone).unwrap();
+        let out = dir.path().join("out");
+        run_all(&p, &out).unwrap();
+        assert_eq!(
+            std::fs::read(zone_stream(&out.join("inside/a.txt"))).unwrap(),
+            zone
+        );
+        // Files opened by double-click get the same mark.
+        let opened = dir.path().join("opened.txt");
+        std::fs::write(&opened, b"x").unwrap();
+        copy_zone(&p, &opened);
+        assert_eq!(std::fs::read(zone_stream(&opened)).unwrap(), zone);
+        // An archive that was not downloaded leaves files unmarked, and the setting can turn it off.
+        let local = dir.path().join("local.zip");
+        zip_with(&local, "b.txt", b"hi", zip::CompressionMethod::Deflated);
+        run_all(&local, &dir.path().join("out2")).unwrap();
+        assert!(std::fs::read(zone_stream(&dir.path().join("out2/b.txt"))).is_err());
+        set_motw(false);
+        run_all(&p, &dir.path().join("out3")).unwrap();
+        set_motw(true);
+        assert!(std::fs::read(zone_stream(&dir.path().join("out3/inside/a.txt"))).is_err());
+    }
+    fn entry(path: &str, is_dir: bool) -> archive::Entry {
+        archive::Entry {
+            path: path.into(),
+            is_dir,
+            size: if is_dir { 0 } else { 10 },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn smart_extract_never_doubles_the_folder() {
+        let dest = Path::new("D:/out");
+        let a = Path::new("C:/dl/photos.zip");
+        // One top folder (with or without its own entry): straight into the destination.
+        let single = [
+            entry("photos", true),
+            entry("photos/a.jpg", false),
+            entry("photos/sub/b.jpg", false),
+        ];
+        assert_eq!(smart_destination(a, &single, &[], dest), dest);
+        assert_eq!(
+            smart_destination(a, &single[1..], &[], dest),
+            dest,
+            "folder entry missing from the list"
+        );
+        // Loose files, or several top-level items: a folder named after the archive.
+        let loose = [entry("a.jpg", false), entry("b.jpg", false)];
+        assert_eq!(smart_destination(a, &loose, &[], dest), dest.join("photos"));
+        let mixed = [entry("one/x.txt", false), entry("two/y.txt", false)];
+        assert_eq!(smart_destination(a, &mixed, &[], dest), dest.join("photos"));
+        let file_and_folder = [entry("readme.txt", false), entry("src/a.rs", false)];
+        assert_eq!(
+            smart_destination(a, &file_and_folder, &[], dest),
+            dest.join("photos")
+        );
+        // A single loose file is not a folder.
+        assert_eq!(
+            smart_destination(a, &[entry("only.txt", false)], &[], dest),
+            dest.join("photos")
+        );
+        // Choosing items inside the one folder keeps them straight in; choosing across folders does not.
+        assert_eq!(
+            smart_destination(a, &mixed, &["one/x.txt".to_string()], dest),
+            dest
+        );
+        assert_eq!(
+            smart_destination(Path::new("data.tar.gz"), &loose, &[], dest),
+            dest.join("data")
+        );
+        assert_eq!(smart_destination(a, &[], &[], dest), dest.join("photos"));
+    }
+
+    fn make_zip(path: &Path, files: &[(&str, &str)], pw: &str) {
+        let mut w = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        for (n, d) in files {
+            let mut o = zip::write::SimpleFileOptions::default();
+            if !pw.is_empty() {
+                o = o.with_aes_encryption(zip::AesMode::Aes256, pw);
+            }
+            w.start_file(n.to_string(), o).unwrap();
+            io::Write::write_all(&mut w, d.as_bytes()).unwrap();
+        }
+        w.finish().unwrap();
+    }
+
+    #[test]
+    fn batch_extracts_each_archive_to_its_own_folder_and_reports_each_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        make_zip(
+            &d.join("folder.zip"),
+            &[("folder/a.txt", "A"), ("folder/b.txt", "B")],
+            "",
+        );
+        make_zip(&d.join("loose.zip"), &[("x.txt", "X"), ("y.txt", "Y")], "");
+        make_zip(&d.join("locked.zip"), &[("s.txt", "secret")], "pw");
+        std::fs::write(d.join("broken.zip"), b"this is not a zip").unwrap();
+        let archives: Vec<PathBuf> = ["folder.zip", "loose.zip", "locked.zip", "broken.zip"]
+            .iter()
+            .map(|n| d.join(n))
+            .collect();
+        let control = progress::Control::new("Extracting", 0, archives.len());
+        let items = progress::run(control.clone(), || batch(&archives, None, true, &[]));
+        assert_eq!(items.len(), 4);
+        assert!(
+            matches!(items[0].outcome, Outcome::Done { files: 2, .. }),
+            "{:?}",
+            items[0].outcome
+        );
+        assert!(matches!(items[1].outcome, Outcome::Done { files: 2, .. }));
+        assert_eq!(items[2].outcome, Outcome::PasswordNeeded);
+        assert!(
+            matches!(items[3].outcome, Outcome::Failed(_)),
+            "{:?}",
+            items[3].outcome
+        );
+        assert_eq!(
+            control.snapshot().finished,
+            4,
+            "one progress step per archive"
+        );
+        // Smart: the single top folder is not doubled; loose files get a folder named after the archive.
+        assert_eq!(
+            std::fs::read_to_string(d.join("folder/a.txt")).unwrap(),
+            "A"
+        );
+        assert!(!d.join("folder/folder").exists());
+        assert_eq!(std::fs::read_to_string(d.join("loose/y.txt")).unwrap(), "Y");
+        assert!(
+            !d.join("locked").exists(),
+            "nothing is left from the protected archive"
+        );
+        let text = summary(&items);
+        assert!(
+            text.starts_with("2 extracted OK, 1 need a password, 1 failed"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Password needed: locked.zip") && text.contains("Failed: broken.zip"),
+            "{text}"
+        );
+        // With the password available, the protected archive is opened too — into one chosen folder.
+        let into = d.join("all");
+        let again = batch(
+            &archives[2..3],
+            Some(&into),
+            false,
+            &["nope".into(), "pw".into()],
+        );
+        assert!(
+            matches!(again[0].outcome, Outcome::Done { files: 1, .. }),
+            "{:?}",
+            again[0].outcome
+        );
+        assert_eq!(
+            std::fs::read_to_string(into.join("locked/s.txt")).unwrap(),
+            "secret"
+        );
+        // Cancelling stops the rest without panicking.
+        let c2 = progress::Control::new("Extracting", 0, 2);
+        c2.cancel.cancel();
+        let cancelled = progress::run(c2, || {
+            batch(&archives[..2], Some(&d.join("never")), true, &[])
+        });
+        assert!(
+            cancelled
+                .iter()
+                .all(|i| matches!(i.outcome, Outcome::Failed(_)))
+        );
+    }
+}
+
+// ---- Smart extract and batch extraction -----------------------------------------------------
+
+/// Where to unpack so there is never an `archive\archive\` doubling: an archive with a single top
+/// folder goes straight into `destination`, anything else into a new folder named after the archive.
+pub fn smart_destination(
+    archive_path: &Path,
+    entries: &[archive::Entry],
+    selected: &[String],
+    destination: &Path,
+) -> PathBuf {
+    let tops: std::collections::BTreeSet<&str> = entries
+        .iter()
+        .filter(|e| {
+            !e.path.is_empty()
+                && e.path != "."
+                && (selected.is_empty() || archive::matches(&e.path, selected))
+        })
+        .filter_map(|e| e.path.split('/').next())
+        .collect();
+    let single_folder = tops.len() == 1 && {
+        let top = *tops.iter().next().expect("one element");
+        entries
+            .iter()
+            .any(|e| e.path == top && e.is_dir || e.path.starts_with(&format!("{top}/")))
+    };
+    if single_folder {
+        destination.to_path_buf()
+    } else {
+        destination.join(archive::base_name(archive_path))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    Done { destination: PathBuf, files: usize },
+    PasswordNeeded,
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct BatchItem {
+    pub archive: PathBuf,
+    pub outcome: Outcome,
+}
+
+fn needs_password(e: &str) -> bool {
+    e.to_lowercase().contains("password")
+}
+
+/// Extracts every archive to its own folder (next to it, or under `into`). Passwords from
+/// `passwords` are tried on protected ones. One failure never stops the others.
+pub fn batch(
+    archives: &[PathBuf],
+    into: Option<&Path>,
+    smart: bool,
+    passwords: &[String],
+) -> Vec<BatchItem> {
+    let mut out = vec![];
+    for (i, p) in archives.iter().enumerate() {
+        progress::overall(
+            &format!("Extracting archive {} of {}", i + 1, archives.len()),
+            archives.len(),
+            i,
+        );
+        if let Err(e) = progress::check() {
+            out.push(BatchItem {
+                archive: p.clone(),
+                outcome: Outcome::Failed(error(e)),
+            });
+            continue;
+        }
+        let outcome = batch_one(p, into, smart, passwords);
+        progress::finish_file();
+        out.push(BatchItem {
+            archive: p.clone(),
+            outcome,
+        });
+    }
+    out
+}
+
+fn batch_one(p: &Path, into: Option<&Path>, smart: bool, passwords: &[String]) -> Outcome {
+    let mut pw = String::new();
+    let mut entries = match archive::list(p, "") {
+        Ok(v) => v,
+        Err(e) if needs_password(&e) => {
+            let Some((good, v)) = passwords
+                .iter()
+                .find_map(|c| archive::list(p, c).ok().map(|v| (c.clone(), v)))
+            else {
+                return Outcome::PasswordNeeded;
+            };
+            pw = good;
+            v
+        }
+        Err(e) => return Outcome::Failed(e),
+    };
+    entries.retain(|e| !e.path.is_empty() && e.path != ".");
+    if pw.is_empty() && archive::is_encrypted(&entries) && !archive::check_password(p, &entries, "")
+    {
+        match passwords
+            .iter()
+            .find(|c| archive::check_password(p, &entries, c))
+        {
+            Some(good) => pw = good.clone(),
+            None => return Outcome::PasswordNeeded,
+        }
+    }
+    let base = match into {
+        Some(d) => d.to_path_buf(),
+        None => p
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(".")),
+    };
+    let dest = if smart {
+        smart_destination(p, &entries, &[], &base)
+    } else {
+        base.join(archive::base_name(p))
+    };
+    let files = entries.iter().filter(|e| !e.is_dir).count();
+    progress::note(&p.file_name().unwrap_or_default().to_string_lossy());
+    match run(p, &dest, &[], &pw, &entries, Conflict::Rename) {
+        Ok(r) => Outcome::Done {
+            destination: r.destination,
+            files,
+        },
+        Err(e) if needs_password(&e) => Outcome::PasswordNeeded,
+        Err(e) => Outcome::Failed(e),
+    }
+}
+
+/// "3 extracted, 1 needs a password, 1 failed" plus one line for each problem.
+pub fn summary(items: &[BatchItem]) -> String {
+    let ok = items
+        .iter()
+        .filter(|i| matches!(i.outcome, Outcome::Done { .. }))
+        .count();
+    let pw = items
+        .iter()
+        .filter(|i| i.outcome == Outcome::PasswordNeeded)
+        .count();
+    let bad = items.len() - ok - pw;
+    let mut s = format!("{ok} extracted OK, {pw} need a password, {bad} failed");
+    for i in items {
+        let name = i.archive.file_name().unwrap_or_default().to_string_lossy();
+        match &i.outcome {
+            Outcome::PasswordNeeded => s.push_str(&format!("\nPassword needed: {name}")),
+            Outcome::Failed(e) => s.push_str(&format!("\nFailed: {name} — {e}")),
+            Outcome::Done { .. } => {}
+        }
+    }
+    s
 }

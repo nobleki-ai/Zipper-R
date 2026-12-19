@@ -4,6 +4,24 @@ A small, clean archive manager for Windows, Linux and macOS, written in Rust wit
 [egui](https://github.com/emilk/egui). Open, preview, extract, edit and convert
 archives without needing any other program installed.
 
+**Version 0.5.0** · [github.com/nobleki-ai/Zipper-R](https://github.com/nobleki-ai/Zipper-R) · MIT licence
+
+## What's new in 0.5.0
+
+- **Create archives:** *New* and *Add* open a dialog for ZIP, 7z, TAR.GZ, TAR.XZ and TAR.ZST (name, folder, level, method, solid mode,
+  split into parts, password with AES-256, ZIP comment); folders are added recursively with empty folders kept.
+- **Faster edits:** 7z and TAR archives are edited by streaming unchanged entries into the new file (no scratch folder);
+  timestamps, permissions and attributes are kept. Saving is crash-safe (flushed, then swapped in one step).
+- **Safety:** zip-bomb limits, no doubled folders ("smart extract"), 7-Zip names that look like switches are harmless,
+  Mark of the Web is copied to extracted files on Windows.
+- **Power features:** batch extraction, archives inside archives, checksums (CRC-32, SHA-256, MD5) and checksum-file
+  verification, optional saved passwords (Windows DPAPI / macOS Keychain / Linux secret service), file-name encodings for old ZIPs,
+  previews for PDF (first page), hex and highlighted code.
+- **Windows integration:** right-click menu, file associations and command-line actions (Settings > Integration); an installer
+  with a Start menu shortcut whose uninstaller removes those entries.
+- **RAR creation is off by default** (Settings > Advanced > *Allow creating RAR archives*); reading RAR is unchanged.
+- **Help > About** shows the version and *Check for updates* (asks GitHub for the latest release; nothing is downloaded).
+
 ## Features
 
 - **Open & extract:** ZIP (and zip-based files such as docx, xlsx, epub, apk, jar), RAR (all versions, via the
@@ -16,12 +34,12 @@ archives without needing any other program installed.
   Archives with encrypted file names need a password to show their contents. **Test** runs only when you choose it.
 - **Edit:** add files, delete, rename, create folders, encrypt (ZIP and RAR). Works on ZIP, RAR, 7z and the TAR family.
   Changes are made on a private copy — use **Save**, **Undo** and **Redo**, and you get a warning before closing with
-  unsaved changes.
+  unsaved changes. 7z and TAR edits stream unchanged entries into the new archive, so nothing is unpacked to a temporary folder.
 - **Save as…** converts an archive to ZIP, 7z, RAR, TAR, TAR.GZ, TAR.BZ2, TAR.XZ, TAR.ZST or TAR.LZ4.
 - **Double-click a file** to extract just that file to a temporary folder and open it in your default app.
   On Windows, files open through their registered file association, not File Explorer; a missing default app is reported.
-  **Preview** still shows text and images (png, jpg, gif, bmp) inside the app. Other preview types open in your default
-  app; programs and scripts are never launched from inside an archive.
+  **Preview** shows text (colored for common code types), a hex view for binary files, PNG, JPEG, GIF (first frame) and BMP pictures with zoom, and PDFs page by page (Previous / Next)
+  inside the app. Other picture formats (WebP, TIFF, …) open in your default app; programs and scripts are never launched from inside an archive.
 - **Targeted RAR reads:** small single files are read directly, without decompressing unrelated files or writing preview
   files to disk. Larger selections skip independent unselected files and stop after the last selected member. Solid
   archives may still need to decode preceding files to rebuild compression history.
@@ -80,45 +98,76 @@ application-specific structure or signatures. The same table is available from *
 
 ## Size and build checks
 
-The existing Windows release executable, measured before this Help update, is **9,291,264 bytes (9.29 MB / 8.86 MiB)**,
-already below the 10 MB target. The development executable is **56,090,624 bytes (56.09 MB)**; it is not the release download.
-The build cache, intermediate libraries and debug symbols are development artifacts, not files to distribute.
+Measured on 0.5.0 (Windows, `cargo build --release`): the release executable is
+**12,644,352 bytes (12.64 MB / 12.06 MiB)**. The development executable is 72,394,752 bytes (72.39 MB); it is not the
+download, and neither are the build cache or debug symbols. The Windows installer is a little smaller than the program plus
+its documents, because Inno Setup compresses it (LZMA2).
 
 | Release executable section | Bytes | Share |
 | --- | ---: | ---: |
-| Executable code (`.text`) | 7,268,352 | 78.2% |
-| Read-only data (`.rdata`) | 1,871,360 | 20.1% |
-| Unwind metadata (`.pdata`) | 120,832 | 1.3% |
-| Relocations (`.reloc`) | 25,088 | 0.3% |
-| Writable data (`.data`) | 4,608 | <0.1% |
+| Executable code (`.text`) | 8,436,224 | 69.8% |
+| Read-only data (`.rdata`) | 3,393,024 | 28.1% |
+| Unwind metadata (`.pdata`) | 182,272 | 1.5% |
+| Relocations (`.reloc`) | 69,120 | 0.6% |
+| Writable data (`.data`) | 5,120 | <0.1% |
 
-The remainder is executable headers/alignment. GUI/rendering, archive codecs, filesystem readers, image decoders
-and embedded fonts contribute code/data; their individual linked sizes have **not** been measured. Intermediate-library
-file sizes would not reliably identify their contribution after link-time optimization.
-The release profile already uses size optimization, whole-program LTO, one codegen unit, abort-on-panic and symbol stripping.
-No format or preview support was removed to shrink the app. Further size tuning should be measured during release,
-including whether `opt-level = "z"` beats the current `"s"`; a smaller result is not guaranteed.
+How the size changed:
+
+| Version / step | Release executable |
+| --- | ---: |
+| 0.1.0 (first release build) | 9.29 MB |
+| After size tuning (`opt-level = "z"`, PNG-only image support, no in-app JPEG/GIF/BMP preview) | 8.39 MB |
+| 0.5.0 before the power features | 8.44 MB |
+| 0.5.0 with PDF preview, checksums, name encodings, saved passwords, batch and nested archives | 12.05 MB |
+| 0.5.0 with streaming edits, About / update check, shell integration | 12.09 MB |
+| 0.5.0 final (JPEG, GIF and BMP preview, PDF page navigation) |  12.24 MB |
+| 0.5.0 release candidate (licence notices built into the program, crash reports, `zipper-r` name) | **12.64 MB** |
+
+The last 0.4 MB is the licence list (THIRD-PARTY-NOTICES.txt, 390 KB of text) that is built into the program so Help > Open-source licences always works. Most of the 3.6 MB growth in 0.5.0 before that comes from the PDF renderer (`hayro`, which embeds the standard PDF fonts, hence the
+larger read-only data); the hashing, encoding-detection and DPAPI code is small by comparison. The individual
+linked sizes were **not** measured crate by crate, because link-time optimization makes per-library file sizes misleading.
+The release profile uses size optimization, whole-program LTO, one codegen unit, abort-on-panic and symbol stripping.
+If the PDF preview is not worth about 3.5 MB to you, removing the `hayro` dependency and `preview::pdf_first_page` is the
+single biggest saving available; the rest of the app does not depend on it.
 
 For routine updates, use `cargo build` only. Full tests, optimized release builds, screenshots and visual comparisons
-are reserved for release preparation unless specifically requested. The new release size must be remeasured then, including the extraction safeguards and their small filesystem/tempfile dependencies.
+are for release preparation: run `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check` and
+`cargo deny check`, build with `--release`, and re-measure the numbers above.
 
 ## Download
 
-Get the build for your system from the [Releases](../../releases) page:
+Get the build for your system from the [Releases](../../releases) page. Every download contains
+`THIRD-PARTY-NOTICES.txt` (the licences of the open-source packages Zipper-R is built from); in the app it opens from
+**Help > Open-source licences**. Checksums are in `SHA256SUMS.txt`. Release notes are the matching section of
+[CHANGELOG.md](CHANGELOG.md).
 
 | System | File |
 | --- | --- |
-| Windows (64-bit) | `zipper-r-<version>-windows-x86_64.zip` |
-| Linux (x86-64 / ARM64) | `zipper-r-<version>-linux-x86_64.tar.gz` / `zipper-r-<version>-linux-aarch64.tar.gz` |
-| macOS (Apple Silicon / Intel) | `zipper-r-<version>-macos-aarch64.tar.gz` / `zipper-r-<version>-macos-x86_64.tar.gz` |
+| Windows (64-bit) | `zipper-r-<tag>-windows-x86_64-setup.exe` (installer) or `zipper-r-<tag>-windows-x86_64.zip` |
+| Linux (x86-64 / ARM64) | `zipper-r-<tag>-linux-x86_64.tar.gz` / `zipper-r-<tag>-linux-aarch64.tar.gz` |
+| macOS (Apple Silicon / Intel) | `zipper-r-<tag>-macos-aarch64.zip` / `zipper-r-<tag>-macos-x86_64.zip` (contains `Zipper-R.app`) |
 
-Unzip it and run `zipper-r` (`zipper-r.exe` on Windows). Checksums are in `SHA256SUMS.txt`.
+**Windows.** Unzip and run `zipper-r.exe`, or use the installer: Start menu shortcut, optional desktop icon, and two
+unchecked options — *Add Zipper-R to the right-click menu* and *Open archives with Zipper-R* — that only change your own
+Windows account (no administrator rights). Uninstalling removes those entries again. Windows builds are code-signed only
+when the maintainers have added a signing certificate to the release workflow; an unsigned build makes SmartScreen ask you to
+confirm.
 
-> The builds are not code-signed. Windows SmartScreen may ask you to confirm, and on macOS you may need to
-> right-click → **Open** the first time (or run `xattr -d com.apple.quarantine zipper-r`).
-> On Linux you need GTK 3 installed (it is on almost every desktop).
+**macOS.** The `.app` is signed and notarised only when the maintainers have added Apple signing secrets to the release
+workflow. Until then the macOS downloads are marked **preview (unsigned)** (`...-unsigned-preview.zip`). To open an unsigned
+app: unzip it, move `Zipper-R.app` to Applications, right-click it, choose **Open**, and choose **Open** again in the dialog.
+If macOS still refuses, run `xattr -dr com.apple.quarantine /Applications/Zipper-R.app` in Terminal.
+
+**Linux.** Unpack the `.tar.gz` and run `./zipper-r`. It also holds `zipper-r.desktop` and `zipper-r.png`; `INSTALL.txt`
+shows how to add them to your applications menu. You need GTK 3 (it is on almost every desktop).
+
+**If the program stops unexpectedly** it writes a short report (version, system, message, place in the code; no archive names
+or passwords) to the `crash` folder of the settings folder and, on Windows, tells you where. Open it with **Help > Open crash
+reports folder** and attach the file when you report the problem.
 
 ## Build from source
+
+The program is built as `zipper-r` (`zipper-r.exe` on Windows): `target/release/zipper-r`.
 
 You need [Rust](https://rustup.rs) (stable) and a C compiler. On Linux also install:
 
@@ -135,15 +184,28 @@ cargo run --release -- --screenshot out.png   # save a picture of the window and
 
 ## Publishing a release (maintainers)
 
-1. Change `repository` in `Cargo.toml` to your GitHub address and bump `version`.
-2. Commit, then tag and push: `git tag v0.1.0 && git push origin v0.1.0`.
-3. The **Release** workflow builds Windows, Linux and macOS packages and attaches them to a new GitHub Release.
+1. Bump `version` in `Cargo.toml`, move the changes into a new `## [x.y.z] - date` section of `CHANGELOG.md` (it becomes the
+   release notes), update the README, and run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
+   and `cargo deny check`. Run `cargo about generate about.hbs > THIRD-PARTY-NOTICES.txt` to refresh the licence list that is
+   built into the program (Help > Open-source licences) and commit it.
+2. **Test first:** `git tag v0.5.0-rc1 && git push origin v0.5.0-rc1`. A tag with a suffix is published as a *pre-release*.
+   Check that every file in it opens, runs and contains `THIRD-PARTY-NOTICES.txt` (the workflow's last step also checks this).
+3. Release: `git tag v0.5.0 && git push origin v0.5.0` (the tag must match the version in `Cargo.toml`, apart from the suffix).
+4. The **Release** workflow tests and builds Windows, Linux and macOS packages, the Windows installer and the macOS `.app`,
+   and attaches everything to the GitHub Release. Optional signing switches on when these repository secrets exist:
+   `WINDOWS_CERT_BASE64` + `WINDOWS_CERT_PASSWORD` (Windows) and `APPLE_CERT_BASE64`, `APPLE_CERT_PASSWORD`, `APPLE_ID`,
+   `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD` (macOS sign + notarise). Without them the macOS files are labelled
+   *preview (unsigned)* in their name and in the release notes.
+5. CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test` on all three systems,
+   `cargo deny check` (licences and security advisories) and checks that the licence notices can be generated.
+   Pre-release dependencies are pinned and explained in `docs/dependencies.md`.
 
 ## Notes & limits
 
 - Editing rebuilds the archive: edited RAR files are written in the RAR5 format; very large archives take a moment.
-- Encrypting works for ZIP and RAR only. Adding whole folders by drag-and-drop is not supported yet (files only).
-- The last measured Windows release executable is 9.29 MB; see the size analysis above. Size is kept small by using the OpenGL renderer, a trimmed set of compression options and a size-optimised release build.
+- Encrypting an existing archive works for ZIP and RAR; new 7z and ZIP archives can be created with a password in the Create dialog. Dropping folders is supported.
+- Edited 7z archives are written without solid compression (each file is compressed on its own), so they can be somewhat larger than the original.
+- The last measured Windows release executable is 12.64 MB (0.5.0); see the size analysis above. Size is kept down by using the OpenGL renderer, a trimmed set of compression options and a size-optimised release build.
 - Free software under the MIT license — see [LICENSE](LICENSE). Built on the work of the egui, rars, zip,
   sevenz-rust2, tar, flate2, bzip2, liblzma, zstd and lz4_flex crates.
 

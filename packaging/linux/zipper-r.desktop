@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Zipper-R
+GenericName=Archive manager
+Comment=Open, extract, create and edit ZIP, 7z, RAR, TAR and more
+Exec=zipper-r %F
+Icon=zipper-r
+Terminal=false
+Categories=Utility;Archiving;Compression;
+MimeType=application/zip;application/x-7z-compressed;application/vnd.rar;application/x-rar;application/x-tar;application/gzip;application/x-xz;application/zstd;application/x-cd-image;application/vnd.ms-cab-compressed;
+StartupNotify=true

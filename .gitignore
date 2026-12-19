@@ -3,3 +3,4 @@
 *.zipper-tmp
 
 /target-bloat
+/dist
