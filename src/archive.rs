@@ -547,18 +547,20 @@ fn external_extract(p: &Path, dest: &Path, sel: &[String]) -> Result<(), String>
     let mut o = std::ffi::OsString::from("-o");
     o.push(dest);
     let mut command = Command::new(exe);
-    // `--` ends switch and @listfile parsing, so a member called "-rf" or "@x" is only ever a name;
-    // `-spd` turns off wildcards so "a*b" means exactly that file.
+    // Pass selected members through include switches. Positional names beginning with `@` are
+    // otherwise interpreted as listfiles, and names beginning with `-` are parsed as switches.
+    // `-spd` disables wildcard interpretation.
     command
         .arg("x")
         .arg("-y")
         .arg("-bso0")
         .arg("-bsp0")
         .arg("-spd")
-        .arg(o)
-        .arg("--")
-        .arg(p)
-        .args(sel);
+        .arg(o);
+    for name in sel {
+        command.arg(format!("-i!{name}"));
+    }
+    command.arg("--").arg(p);
     run_external(command)
 }
 
