@@ -547,18 +547,20 @@ fn external_extract(p: &Path, dest: &Path, sel: &[String]) -> Result<(), String>
     let mut o = std::ffi::OsString::from("-o");
     o.push(dest);
     let mut command = Command::new(exe);
-    // `--` ends switch and @listfile parsing, so a member called "-rf" or "@x" is only ever a name;
-    // `-spd` turns off wildcards so "a*b" means exactly that file.
+    // Pass selected members through include switches. Positional names beginning with `@` are
+    // otherwise interpreted as listfiles, and names beginning with `-` are parsed as switches.
+    // `-spd` disables wildcard interpretation.
     command
         .arg("x")
         .arg("-y")
         .arg("-bso0")
         .arg("-bsp0")
         .arg("-spd")
-        .arg(o)
-        .arg("--")
-        .arg(p)
-        .args(sel);
+        .arg(o);
+    for name in sel {
+        command.arg(format!("-i!{name}"));
+    }
+    command.arg("--").arg(p);
     run_external(command)
 }
 
@@ -3597,19 +3599,22 @@ pub fn check_password(p: &Path, entries: &[Entry], pw: &str) -> bool {
 
 /// Name of an archive without its extension(s): `photos.tar.gz` -> `photos`.
 pub fn base_name(p: &Path) -> String {
-    let n = p
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
+    let text = p.to_string_lossy();
+    let n = text
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or_default()
+        .to_string();
     let lower = n.to_lowercase();
     for double in [".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2", ".tar.lz4"] {
         if lower.ends_with(double) {
             return n[..n.len() - double.len()].to_string();
         }
     }
-    p.file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or(n)
+    match n.rfind('.') {
+        Some(0) | None => n,
+        Some(dot) => n[..dot].to_string(),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
