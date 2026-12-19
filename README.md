@@ -4,7 +4,7 @@ A small, clean archive manager for Windows, Linux and macOS, written in Rust wit
 [egui](https://github.com/emilk/egui). Open, preview, extract, edit and convert
 archives without needing any other program installed.
 
-**Version 0.5.0** · [github.com/nobleki-ai/Zipper-R](https://github.com/nobleki-ai/Zipper-R) · MIT licence
+**Version 0.6.0** · [github.com/nobleki-ai/Zipper-R](https://github.com/nobleki-ai/Zipper-R) · MIT licence
 
 ## What's new in 0.5.0
 
