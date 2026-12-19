@@ -8,6 +8,7 @@ so keep the heading format `## [x.y.z] - yyyy-mm-dd`.
 Numbering continues from the v0.7.0 release on GitHub.
 
 ### Fixed
+- 7-Zip extraction now passes selected member names as include patterns, so names such as `-rf` and `@x` are handled literally instead of parsed as switches or listfiles.
 - Linux and macOS: the archive-name helper now understands Windows-style paths (`C:\x\photos.tar.gz` gives `photos`), which fixes the failing tests on those systems.
 - The lint step of CI passes on Linux and macOS: no unused `mut` and no never-read fields on systems without the Windows integration.
 - The version in the program, installer and release workflow matches the release tag again.
