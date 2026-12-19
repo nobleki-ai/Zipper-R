@@ -64,7 +64,9 @@ impl App {
             open_map: Default::default(),
             update_idx: None,
             last_watch_check: Instant::now(),
+            #[cfg(windows)]
             shell_menu: false,
+            #[cfg(windows)]
             shell_assoc: false,
             limit_msg: String::new(),
             leftovers: vec![],
