@@ -227,7 +227,9 @@ struct App {
     open_map: std::collections::HashMap<PathBuf, (PathBuf, String, String)>,
     update_idx: Option<usize>,
     last_watch_check: Instant,
+    #[cfg(windows)]
     shell_menu: bool,
+    #[cfg(windows)]
     shell_assoc: bool,
     limit_msg: String,
     leftovers: Vec<PathBuf>,
@@ -533,7 +535,10 @@ fn main() -> eframe::Result {
         .and_then(|i| args.get(i + 1).cloned());
     // Right-click menu actions: several selected items start several processes; the first one
     // collects them all and the others just hand over their path and exit.
+    #[cfg(windows)]
     let mut cli = shell::parse(&args);
+    #[cfg(not(windows))]
+    let cli = shell::parse(&args);
     #[cfg(windows)]
     {
         cli = match cli {
