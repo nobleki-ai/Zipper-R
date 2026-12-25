@@ -229,3 +229,68 @@ mod password_tests {
         job.rx.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 }
+
+#[cfg(test)]
+mod launch_safety_tests {
+    use super::*;
+
+    fn app_with(file: &str) -> App {
+        let mut app = App::new(None, vec![]);
+        app.path = Some(PathBuf::from("any.zip"));
+        app.source = app.path.clone();
+        app.entries.push(Entry {
+            path: file.into(),
+            size: 10,
+            ..Default::default()
+        });
+        app.selected.insert(file.into());
+        app
+    }
+
+    #[test]
+    fn programs_are_refused_and_never_extracted_to_open() {
+        for file in ["setup.exe", "docs/link.URL", "help.chm", "run.application"] {
+            let mut app = app_with(file);
+            app.view_file(&egui::Context::default(), true);
+            assert!(
+                app.job.is_none(),
+                "{file} must not be extracted to be opened"
+            );
+            assert!(
+                app.error && app.status.contains("aren't opened from inside an archive"),
+                "{file}: {}",
+                app.status
+            );
+            assert!(app.dialog == Dialog::None);
+        }
+    }
+
+    #[test]
+    fn macro_documents_ask_first_and_open_only_after_the_person_agrees() {
+        let mut app = app_with("budget.xlsm");
+        let ctx = egui::Context::default();
+        app.view_file(&ctx, true);
+        assert!(app.dialog == Dialog::MacroWarn, "a warning comes first");
+        assert!(
+            app.job.is_none(),
+            "nothing is extracted before the person agrees"
+        );
+        // "Open" in the warning: the same request goes through once.
+        app.dialog = Dialog::None;
+        app.macro_ok = true;
+        app.view_file(&ctx, true);
+        assert!(app.job.is_some(), "the file is extracted to open");
+        assert!(!app.macro_ok, "the permission is used up");
+        // Cancel leaves nothing behind: asking again shows the warning again.
+        let mut again = app_with("slides.PPTM");
+        again.view_file(&ctx, true);
+        assert!(again.dialog == Dialog::MacroWarn && !again.macro_ok);
+    }
+
+    #[test]
+    fn ordinary_documents_open_without_a_warning() {
+        let mut app = app_with("report.docx");
+        app.view_file(&egui::Context::default(), true);
+        assert!(app.dialog == Dialog::None && app.job.is_some());
+    }
+}

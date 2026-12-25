@@ -4,7 +4,9 @@ A small, clean archive manager for Windows, Linux and macOS, written in Rust wit
 [egui](https://github.com/emilk/egui). Open, preview, extract, edit and convert
 archives without needing any other program installed.
 
-**Version 0.8.0** · [github.com/nobleki-ai/Zipper-R](https://github.com/nobleki-ai/Zipper-R) · MIT licence
+![Zipper-R with an archive open](docs/screenshots/open.png)
+
+**Version 0.9.0** · [github.com/nobleki-ai/Zipper-R](https://github.com/nobleki-ai/Zipper-R) · MIT licence
 
 ## What's new in 0.5.0
 
@@ -21,6 +23,17 @@ archives without needing any other program installed.
   with a Start menu shortcut whose uninstaller removes those entries.
 - **RAR creation is off by default** (Settings > Advanced > *Allow creating RAR archives*); reading RAR is unchanged.
 - **Help > About** shows the version and *Check for updates* (asks GitHub for the latest release; nothing is downloaded).
+
+## Screenshots
+
+| | |
+| --- | --- |
+| ![The start screen with recent archives](docs/screenshots/empty.png)<br>Start screen: recent archives on the right, New and Open | ![An open archive](docs/screenshots/open.png)<br>An open archive with its details on the right |
+| ![The Extract window](docs/screenshots/extract.png)<br>Extract window: destination, conflicts, smart extract | ![Dark mode](docs/screenshots/dark.png)<br>Dark mode |
+
+The pictures show made-up file names. To retake them after a change: `cargo build --release`, then
+`powershell -File scripts/make-screenshots.ps1` (Windows) or `sh scripts/make-screenshots.sh` (Linux, macOS). They use
+`--screenshot <file>` with `--demo`, `--demo=empty`, `--demo=extract` and `--dark` (see `src/demo.rs`).
 
 ## Features
 
@@ -98,8 +111,8 @@ application-specific structure or signatures. The same table is available from *
 
 ## Size and build checks
 
-Measured on 0.8.0 (Windows, `cargo build --release`): the release executable is
-**12,644,352 bytes (12.64 MB / 12.06 MiB)**. The development executable is 72,394,752 bytes (72.39 MB); it is not the
+Measured on 0.9.0 (Windows, `cargo build --release`): the release executable is
+**12,688,896 bytes (12.69 MB / 12.10 MiB)**. The development executable is 72,394,752 bytes (72.39 MB); it is not the
 download, and neither are the build cache or debug symbols. The Windows installer is a little smaller than the program plus
 its documents, because Inno Setup compresses it (LZMA2).
 
@@ -121,7 +134,8 @@ How the size changed:
 | 0.5.0 with PDF preview, checksums, name encodings, saved passwords, batch and nested archives | 12.05 MB |
 | 0.5.0 with streaming edits, About / update check, shell integration | 12.09 MB |
 | 0.5.0 final (JPEG, GIF and BMP preview, PDF page navigation) |  12.24 MB |
-| 0.5.0 release candidate (licence notices built into the program, crash reports, `zipper-r` name) | **12.64 MB** |
+| 0.5.0 release candidate (licence notices built into the program, crash reports, `zipper-r` name) |  12.64 MB |
+| 0.9.0 (polish and hardening) | **12.69 MB** |
 
 The last 0.4 MB is the licence list (THIRD-PARTY-NOTICES.txt, 390 KB of text) that is built into the program so Help > Open-source licences always works. Most of the 3.6 MB growth in 0.5.0 before that comes from the PDF renderer (`hayro`, which embeds the standard PDF fonts, hence the
 larger read-only data); the hashing, encoding-detection and DPAPI code is small by comparison. The individual
@@ -188,9 +202,9 @@ cargo run --release -- --screenshot out.png   # save a picture of the window and
    release notes), update the README, and run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
    and `cargo deny check`. Run `cargo about generate about.hbs > THIRD-PARTY-NOTICES.txt` to refresh the licence list that is
    built into the program (Help > Open-source licences) and commit it.
-2. **Test first:** `git tag v0.8.0-rc1 && git push origin v0.8.0-rc1`. A tag with a suffix is published as a *pre-release*.
+2. **Test first:** `git tag v0.9.0-rc1 && git push origin v0.9.0-rc1`. A tag with a suffix is published as a *pre-release*.
    Check that every file in it opens, runs and contains `THIRD-PARTY-NOTICES.txt` (the workflow's last step also checks this).
-3. Release: `git tag v0.8.0 && git push origin v0.8.0` (the tag must match the version in `Cargo.toml`, apart from the suffix).
+3. Release: `git tag v0.9.0 && git push origin v0.9.0` (the tag must match the version in `Cargo.toml`, apart from the suffix).
 4. The **Release** workflow tests and builds Windows, Linux and macOS packages, the Windows installer and the macOS `.app`,
    and attaches everything to the GitHub Release. Optional signing switches on when these repository secrets exist:
    `WINDOWS_CERT_BASE64` + `WINDOWS_CERT_PASSWORD` (Windows) and `APPLE_CERT_BASE64`, `APPLE_CERT_PASSWORD`, `APPLE_ID`,
@@ -205,7 +219,7 @@ cargo run --release -- --screenshot out.png   # save a picture of the window and
 - Editing rebuilds the archive: edited RAR files are written in the RAR5 format; very large archives take a moment.
 - Encrypting an existing archive works for ZIP and RAR; new 7z and ZIP archives can be created with a password in the Create dialog. Dropping folders is supported.
 - Edited 7z archives are written without solid compression (each file is compressed on its own), so they can be somewhat larger than the original.
-- The last measured Windows release executable is 12.64 MB (0.8.0); see the size analysis above. Size is kept down by using the OpenGL renderer, a trimmed set of compression options and a size-optimised release build.
+- The last measured Windows release executable is 12.69 MB (0.9.0); see the size analysis above. Size is kept down by using the OpenGL renderer, a trimmed set of compression options and a size-optimised release build.
 - Free software under the MIT license — see [LICENSE](LICENSE). Built on the work of the egui, rars, zip,
   sevenz-rust2, tar, flate2, bzip2, liblzma, zstd and lz4_flex crates.
 

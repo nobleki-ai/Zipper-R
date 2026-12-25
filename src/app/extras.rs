@@ -187,7 +187,7 @@ impl App {
         let n = files.len();
         self.spawn_job(
             "Calculating checksums",
-            &format!("{n} file(s)"),
+            &plural(n, "file"),
             total,
             n,
             move || {
@@ -245,17 +245,11 @@ impl App {
         let only: Vec<String> = self.selected_files().into_iter().map(|e| e.path).collect();
         let (entries, pw) = (self.entries.clone(), self.pw());
         let n = lines.len();
-        self.spawn_job(
-            "Verifying checksums",
-            &format!("{n} line(s)"),
-            0,
-            n,
-            move || {
-                JobOut::Verified(Ok(archive::verify_report(&archive::verify_lines(
-                    &p, &entries, &pw, &lines, &only,
-                ))))
-            },
-        );
+        self.spawn_job("Verifying checksums", &plural(n, "line"), 0, n, move || {
+            JobOut::Verified(Ok(archive::verify_report(&archive::verify_lines(
+                &p, &entries, &pw, &lines, &only,
+            ))))
+        });
     }
 
     // ---- saved passwords ------------------------------------------------------------------
@@ -301,7 +295,7 @@ impl App {
     pub(crate) fn remove_leftovers(&mut self) {
         let files = std::mem::take(&mut self.leftovers);
         match archive::remove_leftovers(&files) {
-            Ok(n) => self.ok(format!("Removed {n} leftover temporary file(s)")),
+            Ok(n) => self.ok(format!("Removed {} leftover temporary", plural(n, "file"))),
             Err(e) => self.fail(e),
         }
     }

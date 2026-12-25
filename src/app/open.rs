@@ -206,6 +206,12 @@ impl App {
             if is_risky(&ext) {
                 return self.fail("For safety, programs and scripts aren't opened from inside an archive — extract it first".into());
             }
+            if can_contain_macros(&ext) && !self.macro_ok {
+                // Asked once; "Open" in the warning comes back here with `macro_ok` set.
+                self.dialog = Dialog::MacroWarn;
+                return;
+            }
+            self.macro_ok = false;
             let tmp = self.tmp_dir().join("open").join(n.to_string());
             self.open_map
                 .insert(tmp.join(&full), (p.clone(), full.clone(), pw.clone()));

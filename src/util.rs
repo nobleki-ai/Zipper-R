@@ -120,12 +120,62 @@ pub(crate) fn fmt_dur(secs: f32) -> String {
     }
 }
 
+/// File types that run code or change the system when opened. They are never launched from inside an archive.
+pub(crate) const RISKY_EXTENSIONS: &[&str] = &[
+    "exe",
+    "msi",
+    "bat",
+    "cmd",
+    "com",
+    "scr",
+    "ps1",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "hta",
+    "jar",
+    "lnk",
+    "reg",
+    "dll",
+    "sh",
+    "app",
+    "pif",
+    "cpl",
+    "msc",
+    "appx",
+    "msix",
+    "url",
+    "chm",
+    "wsh",
+    "ws",
+    "psm1",
+    "psd1",
+    "ps1xml",
+    "msp",
+    "msh",
+    "inf",
+    "scf",
+    "application",
+    "gadget",
+    "xbap",
+    "library-ms",
+    "settingcontent-ms",
+    "appref-ms",
+];
+
+/// Office files that may carry macros: they open, but only after the person has been warned.
+pub(crate) const MACRO_EXTENSIONS: &[&str] = &[
+    "docm", "dotm", "xlsm", "xltm", "xlam", "pptm", "potm", "ppam",
+];
+
 pub(crate) fn is_risky(ext: &str) -> bool {
-    [
-        "exe", "msi", "bat", "cmd", "com", "scr", "ps1", "vbs", "vbe", "js", "jse", "wsf", "hta",
-        "jar", "lnk", "reg", "dll", "sh", "app", "pif", "cpl", "msc", "appx", "msix",
-    ]
-    .contains(&ext)
+    RISKY_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+}
+
+pub(crate) fn can_contain_macros(ext: &str) -> bool {
+    MACRO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
 }
 
 pub(crate) fn is_archive_name(n: &str) -> bool {
@@ -255,4 +305,103 @@ pub(crate) fn open_crash_folder() -> Result<(), String> {
     let dir = crate::crash::crash_dir().ok_or("There is no settings folder on this system")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     launch_folder(&dir)
+}
+
+#[cfg(test)]
+mod risky_tests {
+    use super::*;
+
+    #[test]
+    fn programs_scripts_and_shortcuts_are_never_run_from_an_archive() {
+        for ext in [
+            "exe",
+            "msi",
+            "bat",
+            "cmd",
+            "com",
+            "scr",
+            "ps1",
+            "vbs",
+            "vbe",
+            "js",
+            "jse",
+            "wsf",
+            "hta",
+            "jar",
+            "lnk",
+            "reg",
+            "dll",
+            "sh",
+            "app",
+            "pif",
+            "cpl",
+            "msc",
+            "appx",
+            "msix",
+            // added in 0.9.0
+            "url",
+            "chm",
+            "wsh",
+            "ws",
+            "psm1",
+            "psd1",
+            "ps1xml",
+            "msp",
+            "msh",
+            "inf",
+            "scf",
+            "application",
+            "gadget",
+            "xbap",
+            "library-ms",
+            "settingcontent-ms",
+            "appref-ms",
+        ] {
+            assert!(is_risky(ext), "{ext} must be refused");
+            assert!(
+                is_risky(&ext.to_uppercase()),
+                "{ext} in capitals must be refused too"
+            );
+        }
+        for ext in ["txt", "pdf", "docx", "xlsx", "png", "zip", "docm", "md", ""] {
+            assert!(!is_risky(ext), "{ext} is an ordinary file");
+        }
+    }
+
+    #[test]
+    fn office_files_with_macros_get_a_warning_but_are_not_refused() {
+        for ext in [
+            "docm", "dotm", "xlsm", "xltm", "xlam", "pptm", "potm", "ppam", "DOCM",
+        ] {
+            assert!(can_contain_macros(ext), "{ext}");
+            assert!(!is_risky(ext), "{ext} may be opened after the warning");
+        }
+        for ext in ["docx", "xlsx", "pptx", "doc", "xls", "txt", "exe"] {
+            assert!(!can_contain_macros(ext), "{ext}");
+        }
+    }
+}
+
+/// "1 file", "2 files", "0 files": the number with the noun in the right form (regular plurals only).
+pub(crate) fn plural(n: usize, noun: &str) -> String {
+    if n == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{n} {noun}s")
+    }
+}
+
+#[cfg(test)]
+mod plural_tests {
+    use super::plural;
+
+    #[test]
+    fn one_is_singular_everything_else_plural() {
+        assert_eq!(plural(0, "file"), "0 files");
+        assert_eq!(plural(1, "file"), "1 file");
+        assert_eq!(plural(2, "folder"), "2 folders");
+        assert_eq!(plural(1, "item"), "1 item");
+        assert_eq!(plural(12, "archive"), "12 archives");
+        assert_eq!(plural(1, "complete file"), "1 complete file");
+    }
 }

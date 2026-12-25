@@ -42,6 +42,7 @@ impl App {
             Dialog::Batch => "Extract each to its own folder",
             Dialog::BatchSummary => "Batch finished",
             Dialog::Checksums => "Checksums",
+            Dialog::MacroWarn => "Macros",
             Dialog::Extract(_) | Dialog::Help | Dialog::ConfirmClose | Dialog::None => "",
         };
         let (mut go, mut cancel, mut theme) = (false, false, false);
@@ -65,7 +66,7 @@ impl App {
                     ui.add(egui::TextEdit::singleline(&mut self.in1));
                 }
                 Dialog::ConfirmDelete => {
-                    ui.label(format!("{} item(s) will be removed from the archive.", self.selected.len()));
+                    ui.label(format!("{} will be removed from the archive.", plural(self.selected.len(), "item")));
                 }
                 Dialog::Rename | Dialog::NewFolder => {
                     ui.label(if d == Dialog::Rename { "New name:" } else { "Folder name:" });
@@ -94,7 +95,7 @@ impl App {
                 }
                 Dialog::Batch => {
                     ui.set_max_width(440.0);
-                    ui.label(format!("{} archives selected:", self.batch_files.len()));
+                    ui.label(format!("{} selected:", plural(self.batch_files.len(), "archive")));
                     for f in self.batch_files.iter().take(6) {
                         ui.label(RichText::new(f.file_name().unwrap_or_default().to_string_lossy().to_string()).size(12.0).color(muted()));
                     }
@@ -155,6 +156,11 @@ impl App {
                         }
                     });
                 }
+                Dialog::MacroWarn => {
+                    ui.set_max_width(400.0);
+                    ui.label(RichText::new("This file can contain macros").strong());
+                    ui.label("This file can contain macros – open it only if you trust the archive.");
+                }
                 Dialog::UpdateArchive => {
                     let name = self
                         .update_idx
@@ -181,7 +187,7 @@ impl App {
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.button(if d == Dialog::LimitHit { "Allow once" } else if d == Dialog::Leftovers { "Remove them" } else if d == Dialog::UpdateArchive { "Update archive" } else if d == Dialog::Batch { "Extract each" } else if d == Dialog::BatchSummary || d == Dialog::Checksums { "Close" } else { "OK" }).clicked() {
+                if ui.button(if d == Dialog::LimitHit { "Allow once" } else if d == Dialog::Leftovers { "Remove them" } else if d == Dialog::UpdateArchive { "Update archive" } else if d == Dialog::Batch { "Extract each" } else if d == Dialog::MacroWarn { "Open" } else if d == Dialog::BatchSummary || d == Dialog::Checksums { "Close" } else { "OK" }).clicked() {
                     go = true;
                 }
                 if ui.button("Cancel").clicked() {
@@ -200,6 +206,9 @@ impl App {
             self.dialog = Dialog::None;
             if d == Dialog::LimitHit {
                 self.retry = None;
+            }
+            if d == Dialog::MacroWarn {
+                self.macro_ok = false;
             }
             if d == Dialog::UpdateArchive {
                 self.update_archive_from_watch(false);
@@ -230,6 +239,10 @@ impl App {
                     self.pick_and_add(f)
                 }
                 Dialog::Leftovers => self.remove_leftovers(),
+                Dialog::MacroWarn => {
+                    self.macro_ok = true;
+                    self.view_file(ctx, true);
+                }
                 Dialog::UpdateArchive => self.update_archive_from_watch(true),
                 Dialog::Batch => self.run_batch(),
                 Dialog::BatchSummary | Dialog::Checksums => {}

@@ -147,7 +147,10 @@ pub fn run(verb: Verb, paths: &[PathBuf], password: &str) -> Result<String, Stri
                 }
                 done += 1;
             }
-            Ok(format!("Extracted {done} archive(s)"))
+            Ok(format!(
+                "Extracted {}",
+                crate::util::plural(done, "archive")
+            ))
         }
         Verb::CompressZip | Verb::Compress7z => {
             let (fmt, ext) = if verb == Verb::CompressZip {
@@ -159,9 +162,9 @@ pub fn run(verb: Verb, paths: &[PathBuf], password: &str) -> Result<String, Stri
             let dest = compress_target(paths, ext);
             let written = archive::create(&CreateSpec::new(dest.clone(), fmt), &srcs)?;
             Ok(format!(
-                "Created {} ({} item(s))",
+                "Created {} ({})",
                 written[0].display(),
-                srcs.len()
+                crate::util::plural(srcs.len(), "item")
             ))
         }
     }

@@ -9,7 +9,7 @@ pub(crate) fn tool(
     label: &str,
     enabled: bool,
 ) -> bool {
-    let width = ((ui.ctx().content_rect().width() - 150.0) / 16.0).clamp(64.0, 74.0);
+    let width = ((ui.ctx().content_rect().width() - 150.0) / 17.0).clamp(64.0, 74.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 66.0), Sense::click());
     if enabled && resp.hovered() {
         ui.painter().rect_filled(rect, 6.0, soft());
@@ -41,7 +41,42 @@ pub(crate) fn btn(
     fg: Color32,
     enabled: bool,
 ) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 44.0), Sense::click());
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 44.0), Sense::hover());
+    btn_at(ui, rect, text, icon, fill, fg, enabled)
+}
+
+/// Two buttons of the same size side by side in one row (white, like "Add files" / "Test archive").
+pub(crate) fn btn_pair(
+    ui: &mut egui::Ui,
+    w: f32,
+    a: (&str, bool),
+    b: (&str, bool),
+) -> (bool, bool) {
+    let (row, _) = ui.allocate_exact_size(vec2(w, 44.0), Sense::hover());
+    let half = (w - 8.0) / 2.0;
+    let left = Rect::from_min_size(row.min, vec2(half, 44.0));
+    let right = Rect::from_min_size(pos2(row.min.x + half + 8.0, row.min.y), vec2(half, 44.0));
+    (
+        btn_at(ui, left, a.0, None, bg(), ink(), a.1),
+        btn_at(ui, right, b.0, None, bg(), ink(), b.1),
+    )
+}
+
+fn btn_at(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    text: &str,
+    icon: Option<Icon>,
+    fill: Color32,
+    fg: Color32,
+    enabled: bool,
+) -> bool {
+    let resp = ui.interact(
+        rect,
+        ui.id()
+            .with(("btn", text, rect.min.x as i32, rect.min.y as i32)),
+        Sense::click(),
+    );
     let f = if enabled {
         fill
     } else {
@@ -215,35 +250,6 @@ pub(crate) fn side_item(ui: &mut egui::Ui, icon: Icon, text: &str) -> bool {
         ink(),
     );
     resp.clicked()
-}
-
-pub(crate) fn undo_redo_pair(ui: &mut egui::Ui, can_undo: bool, can_redo: bool) -> (bool, bool) {
-    let (rect, _) = ui.allocate_exact_size(vec2(46.0, 66.0), Sense::hover());
-    let mut out = (false, false);
-    for (i, (icon, en)) in [(Icon::Undo, can_undo), (Icon::Redo, can_redo)]
-        .into_iter()
-        .enumerate()
-    {
-        let r = Rect::from_min_size(
-            pos2(rect.left() + 6.0, rect.top() + 3.0 + i as f32 * 31.0),
-            vec2(34.0, 29.0),
-        );
-        let resp = ui.interact(r, ui.id().with(("ur", i)), Sense::click());
-        ui.painter().rect_filled(r, 6.0, bg());
-        ui.painter()
-            .rect_stroke(r, 6.0, Stroke::new(1.0, ln()), StrokeKind::Inside);
-        icons::draw(
-            ui.painter(),
-            icon,
-            r.center(),
-            13.0,
-            if en { ink() } else { dis() },
-        );
-        if en && resp.clicked() {
-            if i == 0 { out.0 = true } else { out.1 = true }
-        }
-    }
-    out
 }
 
 /// Fits `text` into `max_w` pixels, ending with "…" when it had to be cut.

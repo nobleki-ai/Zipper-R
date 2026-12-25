@@ -63,6 +63,7 @@ impl App {
             watches: vec![],
             open_map: Default::default(),
             update_idx: None,
+            macro_ok: false,
             last_watch_check: Instant::now(),
             shell_menu: false,
             shell_assoc: false,
@@ -305,8 +306,16 @@ impl App {
                     self.update_url = Some(url);
                 }
                 Err(e) => {
-                    self.update_msg = format!("Could not check for updates: {e}");
-                    self.update_url = None;
+                    self.update_msg = if e == update::CURL_MISSING {
+                        e.clone()
+                    } else {
+                        format!("Could not check for updates: {e}")
+                    };
+                    self.update_url = if e == update::CURL_MISSING {
+                        Some(update::RELEASES_URL.to_string())
+                    } else {
+                        None
+                    };
                 }
             },
             JobOut::Verified(r) => match r {
@@ -327,7 +336,7 @@ impl App {
                 if bad {
                     self.fail("Some archives were not extracted — see the summary".into());
                 } else {
-                    self.ok(format!("Extracted {} archive(s)", items.len()));
+                    self.ok(format!("Extracted {}", plural(items.len(), "archive")));
                 }
             }
             JobOut::Updated(archive, pw, r) => match r {
@@ -344,8 +353,8 @@ impl App {
                 Ok(report) => {
                     self.last_destination = Some(report.destination.clone());
                     let message = format!(
-                        "{} file(s) saved, {} skipped. Destination: {}",
-                        report.written,
+                        "{} saved, {} skipped. Destination: {}",
+                        plural(report.written, "file"),
                         report.skipped,
                         report.destination.display()
                     );

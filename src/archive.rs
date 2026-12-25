@@ -547,22 +547,18 @@ fn external_extract(p: &Path, dest: &Path, sel: &[String]) -> Result<(), String>
     let mut o = std::ffi::OsString::from("-o");
     o.push(dest);
     let mut command = Command::new(exe);
-    // Pass selections as include patterns rather than positional names: 7-Zip otherwise
-    // interprets names beginning with "-" or "@" as switches/listfiles.
+    // `--` ends switch and @listfile parsing, so a member called "-rf" or "@x" is only ever a name;
     // `-spd` turns off wildcards so "a*b" means exactly that file.
     command
         .arg("x")
         .arg("-y")
         .arg("-bso0")
         .arg("-bsp0")
-        .arg("-spd");
-    command.arg(o);
-    for name in sel {
-        let mut include = std::ffi::OsString::from("-i!");
-        include.push(name);
-        command.arg(include);
-    }
-    command.arg("--").arg(p);
+        .arg("-spd")
+        .arg(o)
+        .arg("--")
+        .arg(p)
+        .args(sel);
     run_external(command)
 }
 
@@ -1600,8 +1596,8 @@ fn rar_extract(p: &Path, dest: &Path, sel: &[String], pw: &str) -> Result<(), St
         Ok(())
     } else {
         Err(format!(
-            "{} file(s) could not be fully extracted — the archive is damaged or incomplete. Recovered what was possible. First problem: {}",
-            failed.len(),
+            "{} could not be fully extracted — the archive is damaged or incomplete. Recovered what was possible. First problem: {}",
+            crate::util::plural(failed.len(), "file"),
             failed[0]
         ))
     }

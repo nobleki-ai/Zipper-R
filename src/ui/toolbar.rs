@@ -94,11 +94,10 @@ impl App {
                     if tool(ui, Icon::SaveAs, ink(), "Save as…", has) {
                         self.dialog = Dialog::SaveAs;
                     }
-                    let (u, r) = undo_redo_pair(ui, !self.undo.is_empty(), !self.redo.is_empty());
-                    if u {
+                    if tool(ui, Icon::Undo, ink(), "Undo", !self.undo.is_empty()) {
                         self.undo_redo(true);
                     }
-                    if r {
+                    if tool(ui, Icon::Redo, ink(), "Redo", !self.redo.is_empty()) {
                         self.undo_redo(false);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {

@@ -1,7 +1,7 @@
 name: Release
 
 # Builds Zipper-R for Windows, Linux and macOS and publishes a GitHub Release.
-# Start it by pushing a tag such as  v0.8.0  (or  v0.8.0-rc1  for a test release, which is
+# Start it by pushing a tag such as  v0.9.0  (or  v0.9.0-rc1  for a test release, which is
 # published as a pre-release), or run it by hand from the Actions tab.
 #
 # What a release contains
@@ -9,7 +9,7 @@ name: Release
 #   Linux    zipper-r-<tag>-linux-<arch>.tar.gz  (program, .desktop file, icon)
 #   macOS    zipper-r-<tag>-macos-<arch>.zip     (Zipper-R.app)
 # Every download carries THIRD-PARTY-NOTICES.txt, which this workflow generates with cargo-about;
-# the release jobs check that each file really contains it.
+# the last job checks that each file really contains it.
 # The release notes are the section of CHANGELOG.md for the tag's version.
 #
 # Code signing is optional and switches on by itself when the secrets exist:
@@ -86,7 +86,7 @@ jobs:
         run: |
           cargo_version=$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; print(json.load(sys.stdin)['packages'][0]['version'])")
           tag="${GITHUB_REF_NAME#v}"
-          base="${tag%%-*}"   # v0.8.0-rc1 -> 0.8.0
+          base="${tag%%-*}"   # v0.9.0-rc1 -> 0.9.0
           if [ "$base" != "$cargo_version" ]; then
             echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $cargo_version" >&2
             exit 1
@@ -235,34 +235,9 @@ jobs:
           name: ${{ matrix.name }}
           path: ${{ env.ASSET }}
 
-  verify-installer:
-    name: Verify Windows installer notices
-    needs: build
-    runs-on: windows-latest
-    if: startsWith(github.ref, 'refs/tags/v')
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-x86_64
-          path: dist
-
-      - name: Check that the installer contains the licence notices
-        shell: pwsh
-        run: |
-          $installers = @(Get-ChildItem dist -Filter '*-setup.exe' -File)
-          if ($installers.Count -ne 1) { throw "Expected exactly one Windows installer" }
-          $installDir = Join-Path $env:RUNNER_TEMP "zipper-r-installer-check"
-          $process = Start-Process -FilePath $installers[0].FullName -ArgumentList @(
-            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/CURRENTUSER', "/DIR=`"$installDir`""
-          ) -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "Installer failed with exit code $($process.ExitCode)" }
-          if (-not (Test-Path -LiteralPath (Join-Path $installDir 'THIRD-PARTY-NOTICES.txt') -PathType Leaf)) {
-            throw "Installer is missing THIRD-PARTY-NOTICES.txt"
-          }
-
   publish:
     name: Publish release
-    needs: [build, verify-installer]
+    needs: build
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     env:
@@ -278,13 +253,15 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Check that every archive contains the licence notices
+      - name: Check that every download contains the licence notices
         run: |
+          sudo apt-get update && sudo apt-get install -y innoextract
           fail=0
           for f in dist/*; do
             case "$f" in
               *.zip)     listing=$(unzip -Z1 "$f") ;;
               *.tar.gz)  listing=$(tar -tzf "$f") ;;
+              *-setup.exe) listing=$(innoextract --list --silent "$f") ;;
               *) continue ;;
             esac
             if echo "$listing" | grep -q "THIRD-PARTY-NOTICES.txt"; then

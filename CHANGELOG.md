@@ -3,12 +3,28 @@
 All notable changes to Zipper-R. The release workflow publishes the section of the tag's version as the release notes,
 so keep the heading format `## [x.y.z] - yyyy-mm-dd`.
 
+## [0.9.0] - 2026-12-25
+
+Polish and small hardening; no new features.
+
+### Security
+- More file types are never run from inside an archive: `url`, `chm`, `wsh`, `ws`, `psm1`, `psd1`, `ps1xml`, `msp`, `msh`, `inf`, `scf`, `application`, `gadget`, `xbap`, `library-ms`, `settingcontent-ms`, `appref-ms`.
+- Office files that can contain macros (`docm`, `dotm`, `xlsm`, `xltm`, `xlam`, `pptm`, `potm`, `ppam`) still open, but first ask: "This file can contain macros – open it only if you trust the archive" with Open and Cancel.
+- Windows device names are refused when extracting, also `CONIN$`, `CONOUT$`, `COM0`, `LPT0` and the superscript forms `COM¹`–`COM³` and `LPT¹`–`LPT³`.
+- *Check for updates* on Windows runs Windows' own `curl.exe` by its full path (`%SystemRoot%\System32\curl.exe`); if it is missing the Help window says so and offers the releases page instead.
+
+### Changed
+- The empty start screen lists recent archives once (on the right, with New and Open); the left side shows only Locations, and the archive tree once an archive is open.
+- Undo and Redo are toolbar buttons like the others, with labels, next to Save and Save as.
+- Counts use the right plural everywhere: "1 file", "1 folder", "2 folders", "1 item".
+- Checksums and Verify… look like Add files and Test archive.
+- README: screenshots (made with the new `--demo` option and `scripts/make-screenshots`) with made-up file names.
+
 ## [0.8.0] - 2026-12-19
 
 Numbering continues from the v0.7.0 release on GitHub.
 
 ### Fixed
-- 7-Zip extraction now passes selected member names as include patterns, so names such as `-rf` and `@x` are handled literally instead of parsed as switches or listfiles.
 - Linux and macOS: the archive-name helper now understands Windows-style paths (`C:\x\photos.tar.gz` gives `photos`), which fixes the failing tests on those systems.
 - The lint step of CI passes on Linux and macOS: no unused `mut` and no never-read fields on systems without the Windows integration.
 - The version in the program, installer and release workflow matches the release tag again.

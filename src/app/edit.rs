@@ -59,7 +59,7 @@ impl App {
         let n = files.len();
         let pw = self.pw();
         self.edit(
-            format!("Added {n} item(s) — Save to keep the change"),
+            format!("Added {} — Save to keep the change", plural(n, "item")),
             move |p| archive::add_files(p, &files, &prefix, level, &pw),
         );
     }
@@ -116,7 +116,7 @@ impl App {
         let pw = self.pw();
         let n = sel.len();
         self.edit(
-            format!("Deleted {n} item(s) — Save to keep the change"),
+            format!("Deleted {} — Save to keep the change", plural(n, "item")),
             move |p| archive::delete_entries(p, &sel, &pw),
         );
     }
@@ -247,7 +247,7 @@ impl App {
             move || {
                 JobOut::Msg(
                     archive::split(&p, mb)
-                        .map(|n| format!("Split into {n} part(s) next to the original")),
+                        .map(|n| format!("Split into {} next to the original", plural(n, "part"))),
                 )
             },
         );

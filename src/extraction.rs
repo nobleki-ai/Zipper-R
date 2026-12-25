@@ -77,6 +77,28 @@ fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// Names Windows keeps for devices, with any extension: `CON`, `NUL.txt`, `COM1`, `LPT¹`, `CONIN$`…
+/// Writing such a file would talk to the device instead of making a file, so they are refused.
+/// (Checked on every system so the rule is tested everywhere; it is applied on Windows.)
+fn is_reserved_windows_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    match stem.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
+        s => {
+            let mut chars = s.chars();
+            let head: String = chars.by_ref().take(3).collect();
+            (head == "COM" || head == "LPT")
+                && matches!(chars.next(), Some('0'..='9' | '¹' | '²' | '³'))
+                && chars.next().is_none()
+        }
+    }
+}
+
 fn relative(name: &str) -> Result<PathBuf, String> {
     let normalized = name.replace('\\', "/");
     let path =
@@ -88,14 +110,10 @@ fn relative(name: &str) -> Result<PathBuf, String> {
     #[cfg(windows)]
     for component in path.components() {
         let name = component.as_os_str().to_string_lossy();
-        let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
         if name.ends_with([' ', '.'])
             || name.contains(['<', '>', '"', '|', '?', '*'])
             || name.chars().any(|c| c < ' ')
-            || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-                && matches!(stem.as_bytes().get(3), Some(b'1'..=b'9'))
-                && stem.len() == 4)
+            || is_reserved_windows_name(&name)
         {
             return Err(format!("Unsafe Windows filename: {name}"));
         }
@@ -371,7 +389,8 @@ pub fn run(
         }),
         (result, cleanup) => {
             let mut messages = vec![format!(
-                "{written} complete file(s) saved; {skipped} skipped. Existing replacements already completed are kept; this is not a full rollback."
+                "{} saved; {skipped} skipped. Existing replacements already completed are kept; this is not a full rollback.",
+                crate::util::plural(written, "complete file")
             )];
             if let Err(e) = result {
                 messages.push(e);
@@ -819,6 +838,75 @@ mod tests {
                 .iter()
                 .all(|i| matches!(i.outcome, Outcome::Failed(_)))
         );
+    }
+    #[test]
+    fn windows_device_names_are_refused_in_every_spelling() {
+        for name in [
+            "CON",
+            "con",
+            "PRN",
+            "AUX",
+            "NUL",
+            "NUL.txt",
+            "aux.tar.gz",
+            "COM1",
+            "com9.log",
+            "LPT1",
+            "lpt9",
+            "COM0",
+            "LPT0",
+            "COM0.txt",
+            "CONIN$",
+            "conout$",
+            "CONIN$.txt",
+            "COM¹",
+            "COM²",
+            "COM³",
+            "LPT¹",
+            "LPT²",
+            "LPT³",
+            "lpt³.txt",
+            "COM1 ",
+        ] {
+            assert!(is_reserved_windows_name(name), "{name} must be refused");
+        }
+        for name in [
+            "CONSOLE",
+            "COM",
+            "COM10",
+            "COMM1",
+            "LPT",
+            "PORT1",
+            "CONIN",
+            "CONOUT",
+            "NULL",
+            "AUXILIARY",
+            "readme.txt",
+            "com1x",
+            "x.CON",
+            "",
+        ] {
+            assert!(
+                !is_reserved_windows_name(name),
+                "{name} is an ordinary name"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extraction_paths_with_device_names_are_unsafe_on_windows() {
+        for bad in [
+            "folder/CONIN$",
+            "CONOUT$.txt",
+            "a/COM0",
+            "LPT0/x.txt",
+            "dir/COM¹.bin",
+            "LPT³",
+        ] {
+            assert!(relative(bad).is_err(), "{bad}");
+        }
+        assert!(relative("folder/COM10.txt").is_ok());
     }
 }
 

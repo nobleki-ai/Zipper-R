@@ -221,9 +221,12 @@ impl App {
                     if !busy_now {
                         if sel_count > 0 {
                             ui.label(
-                                RichText::new(format!("{sel_count} of {row_count} items"))
-                                    .strong()
-                                    .color(ink()),
+                                RichText::new(format!(
+                                    "{sel_count} of {}",
+                                    plural(row_count, "item")
+                                ))
+                                .strong()
+                                .color(ink()),
                             );
                             ui.label(
                                 RichText::new(format!(
@@ -234,7 +237,7 @@ impl App {
                             );
                         } else {
                             ui.label(
-                                RichText::new(format!("{row_count} items"))
+                                RichText::new(plural(row_count, "item"))
                                     .strong()
                                     .color(ink()),
                             );
@@ -311,14 +314,6 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(10, 14)),
             )
             .show_inside(ui, |ui| {
-                let recent: Vec<PathBuf> = self
-                    .recent
-                    .iter()
-                    .filter(|p| Some(*p) != self.source.as_ref())
-                    .take(4)
-                    .cloned()
-                    .collect();
-                let mut open_recent: Option<PathBuf> = None;
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -338,29 +333,11 @@ impl App {
                                 self.pick_open(home(name));
                             }
                         }
-                        if !recent.is_empty() {
-                            ui.add_space(16.0);
-                            ui.label(RichText::new("RECENT").size(11.0).strong().color(muted()));
-                            ui.add_space(6.0);
-                            for r in &recent {
-                                let n = r
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().to_string())
-                                    .unwrap_or_default();
-                                let ext = n
-                                    .rsplit_once('.')
-                                    .map(|x| x.1.to_uppercase())
-                                    .unwrap_or_default();
-                                let badge_txt: String = ext.chars().take(3).collect();
-                                if recent_item(ui, &badge_txt, &n, &r.to_string_lossy()) {
-                                    open_recent = Some(r.clone());
-                                }
-                            }
-                        }
-                        ui.add_space(16.0);
-                        ui.label(RichText::new("ARCHIVE").size(11.0).strong().color(muted()));
-                        ui.add_space(6.0);
+                        // Recent archives live on the right-hand side of the empty screen, so they are listed once.
                         if let Some(n) = &fname {
+                            ui.add_space(16.0);
+                            ui.label(RichText::new("ARCHIVE").size(11.0).strong().color(muted()));
+                            ui.add_space(6.0);
                             let folders = self.folders();
                             let base = self.base.join("/");
                             let root_label =
@@ -413,13 +390,8 @@ impl App {
                                     self.goto(f.split('/').map(String::from).collect());
                                 }
                             }
-                        } else {
-                            ui.label(RichText::new("Nothing open").color(muted()));
                         }
                     });
-                if let Some(p) = open_recent {
-                    self.open(p);
-                }
             });
     }
 
@@ -485,7 +457,7 @@ impl App {
                     }
                     return;
                 }
-                let room = (ui.available_height() - 156.0).max(120.0);
+                let room = (ui.available_height() - 158.0).max(120.0);
                 egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
                 ui.label(RichText::new("ARCHIVE").size(11.0).strong().color(muted()));
                 ui.add_space(8.0);
@@ -514,7 +486,7 @@ impl App {
                         });
                     });
                 }
-                kv(ui, "Contents", if has { format!("{files} files, {folders} folders") } else { "—".into() }, ink());
+                kv(ui, "Contents", if has { format!("{}, {}", plural(files, "file"), plural(folders, "folder")) } else { "—".into() }, ink());
                 kv(ui, "Archive size", archive_bytes.filter(|_| has).map(human).unwrap_or("—".into()), ink());
                 let saved = match packed {
                     Some(p) if orig > 0 && !locked => Some((1.0 - p as f32 / orig as f32).clamp(0.0, 1.0)),
@@ -570,7 +542,7 @@ impl App {
                 ui.add_space(12.0);
                 ui.label(RichText::new("THIS FOLDER").size(11.0).strong().color(muted()));
                 ui.add_space(8.0);
-                kv(ui, "Items", if has { format!("{folder_dirs} folders, {folder_files} files") } else { "—".into() }, ink());
+                kv(ui, "Items", if has { format!("{}, {}", plural(folder_dirs, "folder"), plural(folder_files, "file")) } else { "—".into() }, ink());
                 kv(ui, "Files size", if has { human(folder_size) } else { "—".into() }, ink());
                 ui.add_space(8.0);
                 egui::Frame::new().fill(soft()).corner_radius(8.0).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
@@ -604,36 +576,30 @@ impl App {
                             kv(ui, "CRC-32", r.crc.map(|c| format!("{c:08X}")).unwrap_or("—".into()), ink());
                         }
                     } else if sel_count > 1 {
-                        ui.label(RichText::new(format!("{sel_count} items selected · {}", human(sel_size))).size(12.5).color(ink()));
+                        ui.label(RichText::new(format!("{} selected · {}", plural(sel_count, "item"), human(sel_size))).size(12.5).color(ink()));
                     } else {
                         ui.label(RichText::new("Select a file to see its size, dates and checksum here.").size(12.5).color(muted()));
                     }
                 });
                 });
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
                     ui.add_space(8.0);
-                    let half = (ui.available_width() - 8.0) / 2.0;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if btn(ui, half, "Add files", None, bg(), ink(), has) {
-                            self.add();
-                        }
-                        if btn(ui, half, "Test archive", None, bg(), ink(), has) {
-                            self.test();
-                        }
-                    });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        let small = |t: &str| egui::Button::new(t).min_size(vec2(half, 30.0));
-                        if ui.add_enabled(has && sel_count > 0, small("Checksums")).clicked() {
-                            self.checksums();
-                        }
-                        if ui.add_enabled(has, small("Verify…")).clicked() {
-                            self.verify_checksum_file();
-                        }
-                    });
-                    ui.add_space(2.0);
+                    let w = ui.available_width();
+                    let (add, test) = btn_pair(ui, w, ("Add files", has), ("Test archive", has));
+                    if add {
+                        self.add();
+                    }
+                    if test {
+                        self.test();
+                    }
+                    let (sums, verify) = btn_pair(ui, w, ("Checksums", has), ("Verify…", has));
+                    if sums {
+                        self.checksums();
+                    }
+                    if verify {
+                        self.verify_checksum_file();
+                    }
                     let w = ui.available_width();
                     if btn(ui, w, "Extract all", None, BLUE, Color32::WHITE, has) {
                         self.extract(false);

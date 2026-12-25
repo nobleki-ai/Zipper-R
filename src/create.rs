@@ -223,7 +223,7 @@ impl CreateDialog {
                 ui.label(RichText::new("Nothing added yet — this will create an empty archive. You can also drop files or folders here.").color(muted));
             } else {
                 let (files, dirs, bytes) = archive::summarize(&self.srcs);
-                ui.label(format!("{files} files, {dirs} folders · {}", crate::human(bytes)));
+                ui.label(format!("{}, {} · {}", crate::util::plural(files, "file"), crate::util::plural(dirs, "folder"), crate::human(bytes)));
                 ui.label(RichText::new(format!("Estimated archive size: about {}", crate::human(archive::estimate_size(&self.srcs, self.fmt, self.level)))).color(muted));
             }
             ui.add_space(6.0);

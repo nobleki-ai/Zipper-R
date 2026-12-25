@@ -67,6 +67,13 @@ impl eframe::App for App {
         {
             self.extract_to(p, PathBuf::from(d), vec![], false);
         }
+        if self.frames == 70
+            && self.path.is_some()
+            && std::env::args().any(|a| a == "--demo=extract")
+        {
+            self.extract_destination = demo::DESTINATION.into();
+            self.dialog = Dialog::Extract(false);
+        }
         if self.frames == 5 && std::env::args().any(|a| a == "--preview-first") {
             let target = self
                 .entries

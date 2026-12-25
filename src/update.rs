@@ -95,9 +95,40 @@ pub fn parse_release(json: &str, current: &str) -> Result<Outcome, String> {
     })
 }
 
+/// Shown when Windows has no `curl.exe` where it normally is; the page opens in the browser instead.
+pub const CURL_MISSING: &str = "Windows curl not found – open the releases page instead";
+pub const RELEASES_URL: &str = "https://github.com/nobleki-ai/Zipper-R/releases";
+
+/// Where Windows keeps its own curl: `%SystemRoot%\System32\curl.exe`. It is run by this full path,
+/// so a `curl.exe` that happens to sit in the current folder or elsewhere on PATH is never picked up.
+#[cfg(windows)]
+pub fn windows_curl_path(system_root: Option<std::ffi::OsString>) -> std::path::PathBuf {
+    let root = system_root
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    root.join("System32").join("curl.exe")
+}
+
+/// The curl program to run: the Windows one by full path, or plain `curl` on Linux and macOS.
+fn curl_program() -> Result<std::path::PathBuf, String> {
+    #[cfg(windows)]
+    {
+        let path = windows_curl_path(std::env::var_os("SystemRoot"));
+        if path.is_file() {
+            Ok(path)
+        } else {
+            Err(CURL_MISSING.to_string())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(std::path::PathBuf::from("curl"))
+    }
+}
+
 /// Asks GitHub (through the `curl` program every current Windows, macOS and Linux has).
 pub fn check() -> Result<Outcome, String> {
-    let mut cmd = std::process::Command::new("curl");
+    let mut cmd = std::process::Command::new(curl_program()?);
     cmd.args([
         "-sS",
         "-L",
@@ -213,7 +244,28 @@ mod tests {
 
     #[test]
     fn the_version_matches_the_package() {
-        assert_eq!(VERSION, "0.8.0");
+        assert_eq!(VERSION, "0.9.0");
         assert!(REPO_URL.ends_with(REPO));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_curl_is_found_by_its_full_system_path() {
+        let p = windows_curl_path(Some(r"D:\Win".into()));
+        assert_eq!(p, std::path::PathBuf::from(r"D:\Win\System32\curl.exe"));
+        let fallback = windows_curl_path(None);
+        assert!(fallback.ends_with(r"System32\curl.exe") && fallback.is_absolute());
+        assert!(
+            curl_program().map(|p| p.is_absolute()).unwrap_or(true),
+            "never a bare name on Windows"
+        );
+    }
+
+    #[test]
+    fn a_missing_curl_has_a_clear_message_and_the_releases_page() {
+        assert_eq!(
+            CURL_MISSING,
+            "Windows curl not found – open the releases page instead"
+        );
+        assert!(RELEASES_URL.starts_with("https://") && RELEASES_URL.ends_with("/releases"));
     }
 }

@@ -22,7 +22,7 @@ impl App {
                             if !self.update_msg.is_empty() {
                                 ui.label(self.update_msg.clone());
                             }
-                            if let Some(url) = self.update_url.clone() && ui.link("Open the download page").clicked() {
+                            if let Some(url) = self.update_url.clone() && ui.button("Open the download page").clicked() {
                                 let _ = update::open_url(&url);
                             }
                         });

@@ -5,6 +5,7 @@ mod app;
 mod archive;
 mod crash;
 mod create;
+mod demo;
 mod extra;
 mod extraction;
 mod icons;
@@ -226,6 +227,7 @@ struct App {
     watches: Vec<Watch>,
     open_map: std::collections::HashMap<PathBuf, (PathBuf, String, String)>,
     update_idx: Option<usize>,
+    macro_ok: bool,
     last_watch_check: Instant,
     // Only the Windows-only Settings > Integration section reads these.
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -284,6 +286,7 @@ enum Dialog {
     Batch,
     BatchSummary,
     Checksums,
+    MacroWarn,
     ConfirmClose,
 }
 
@@ -536,6 +539,7 @@ fn main() -> eframe::Result {
         .and_then(|i| args.get(i + 1).cloned());
     // Right-click menu actions: several selected items start several processes; the first one
     // collects them all and the others just hand over their path and exit.
+    let demo = demo::parse(&args);
     let cli = shell::parse(&args);
     #[cfg(windows)]
     let cli = {
@@ -596,10 +600,17 @@ fn main() -> eframe::Result {
                 std::sync::atomic::Ordering::Relaxed,
             );
             apply_theme(&cc.egui_ctx);
-            let mut app = App::new(shot, load_recent());
+            let mut app = App::new(
+                shot,
+                if demo.is_some() {
+                    demo::recent_names()
+                } else {
+                    load_recent()
+                },
+            );
             progress::set_limits(app.limits_on, app.max_ratio);
             extraction::set_motw(app.motw_on);
-            if let Some(dir) = config_dir() {
+            if let Some(dir) = config_dir().filter(|_| demo.is_none()) {
                 match std::fs::read_to_string(dir.join("destinations.txt")) {
                     Ok(text) => {
                         app.destinations = text
@@ -615,6 +626,15 @@ fn main() -> eframe::Result {
             }
             if let Some(p) = first {
                 app.open(p);
+            }
+            // Documentation pictures: open a made-up archive (see demo.rs).
+            if let Some(mode) = demo
+                && mode != demo::Mode::Empty
+            {
+                let sample = PathBuf::from("shots").join("sample.zip");
+                if demo::write_sample(&sample).is_ok() {
+                    app.open(sample);
+                }
             }
             match cli.clone() {
                 Some(shell::Cli::Run(verb, paths)) => {
