@@ -1710,806 +1710,6 @@ fn under(root: &Path, rel: &str) -> Result<PathBuf, String> {
         .map(|r| root.join(r))
         .ok_or_else(|| "Invalid name".to_string())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct Fixture(PathBuf);
-
-    impl Fixture {
-        fn new() -> Self {
-            let name = fresh_tmp("selected-test").file_name().unwrap().to_owned();
-            let path = std::env::current_dir().unwrap().join("target").join(name);
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-
-    #[test]
-    fn udf_and_bridge_discs_list_and_read_only_selected_files() {
-        use hadris_fs::{Content, Node, Tree};
-        use hadris_storage::host::FileDevice;
-        let f = Fixture::new();
-        let mut tree = Tree::new();
-        tree.insert(
-            "docs/readme.txt",
-            Node::file(Content::bytes("selected UDF contents")),
-        )
-        .unwrap();
-        tree.insert(
-            "unrelated.bin",
-            Node::file(Content::bytes(vec![37; 150_000])),
-        )
-        .unwrap();
-        tree.insert("empty.txt", Node::file(Content::bytes("")))
-            .unwrap();
-        for mode in ["udf", "bridge", "iso9660"] {
-            let path = f.0.join(format!("{mode}.iso"));
-            let device = FileDevice::new(File::create(&path).unwrap()).unwrap();
-            match mode {
-                "udf" => {
-                    hadris_udf::sync::write(device, &tree, &Default::default()).unwrap();
-                }
-                "bridge" => {
-                    hadris_udf::sync::write_bridge(
-                        device,
-                        &tree,
-                        &Default::default(),
-                        &Default::default(),
-                    )
-                    .unwrap();
-                }
-                _ => {
-                    hadris_iso::sync::write(device, &tree, &Default::default()).unwrap();
-                }
-            }
-            assert_eq!(crate::udf::detected(&path).unwrap(), mode != "iso9660");
-            let listing = list(&path, "").unwrap();
-            let readme = listing
-                .iter()
-                .find(|e| e.path.eq_ignore_ascii_case("docs/readme.txt"))
-                .expect(mode);
-            let c = progress::Control::new("Reading", 21, 1);
-            assert_eq!(
-                progress::run(c.clone(), || read_entry(&path, &readme.path, "")).unwrap(),
-                b"selected UDF contents"
-            );
-            assert_eq!((c.snapshot().done, c.snapshot().finished), (21, 1));
-            let dest = f.0.join(format!("out-{mode}"));
-            extract(&path, &dest, std::slice::from_ref(&readme.path), "").unwrap();
-            assert_eq!(
-                std::fs::read(dest.join(&readme.path)).unwrap(),
-                b"selected UDF contents"
-            );
-            assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
-            assert!(!dest.join("unrelated.bin").exists());
-            let empty = listing
-                .iter()
-                .find(|e| e.path.eq_ignore_ascii_case("empty.txt"))
-                .unwrap();
-            assert!(read_entry(&path, &empty.path, "").unwrap().is_empty());
-            let verify = progress::Control::new("Testing", 150_021, 3);
-            progress::run(verify.clone(), || test(&path, "")).unwrap();
-            assert_eq!(
-                (verify.snapshot().done, verify.snapshot().finished),
-                (150_021, 3)
-            );
-            let cancel = progress::Control::new("Cancelled", 0, 0);
-            cancel.cancel.cancel();
-            assert!(
-                progress::run(cancel, || extract(&path, &f.0.join("cancelled"), &[], "")).is_err()
-            );
-            if mode == "bridge" {
-                // Break the ISO root record without changing the UDF recognition sequence.
-                let mut bytes = std::fs::read(&path).unwrap();
-                bytes[16 * 2048 + 156..16 * 2048 + 190].fill(0);
-                std::fs::write(&path, bytes).unwrap();
-                assert_eq!(list(&path, "").unwrap().len(), listing.len());
-            }
-        }
-        let corrupt = f.0.join("corrupt.iso");
-        let mut bytes = vec![0; 40 * 2048];
-        bytes[17 * 2048 + 1..17 * 2048 + 6].copy_from_slice(b"NSR02");
-        std::fs::write(&corrupt, bytes).unwrap();
-        assert!(list(&corrupt, "").err().unwrap().contains("UDF"));
-    }
-
-    fn builder() -> rars::Builder {
-        let mut b = rars::Builder::new(rars::ArchiveVersion::Rar50).store(true);
-        b.add_bytes(
-            b"before.bin".to_vec(),
-            b"unrelated-before-payload".repeat(4096),
-            None,
-            None,
-        )
-        .unwrap();
-        b.add_bytes(
-            b"docs/readme.txt".to_vec(),
-            b"Only this file should be read.".to_vec(),
-            None,
-            None,
-        )
-        .unwrap();
-        b.add_bytes(
-            b"docs/notes.txt".to_vec(),
-            b"Another selected document.".to_vec(),
-            None,
-            None,
-        )
-        .unwrap();
-        b.add_bytes(
-            b"after.bin".to_vec(),
-            b"unrelated-after-payload".repeat(4096),
-            None,
-            None,
-        )
-        .unwrap();
-        b
-    }
-
-    fn damage_payload(path: &Path, marker: &[u8]) -> bool {
-        let mut bytes = std::fs::read(path).unwrap();
-        let Some(offset) = bytes.windows(marker.len()).position(|w| w == marker) else {
-            return false;
-        };
-        bytes[offset] ^= 1;
-        std::fs::write(path, bytes).unwrap();
-        true
-    }
-
-    #[test]
-    fn progress_tracks_real_bytes_and_files_across_archive_formats() {
-        let f = Fixture::new();
-        let src = f.0.join("source");
-        std::fs::create_dir_all(src.join("docs")).unwrap();
-        std::fs::write(src.join("docs/readme.txt"), b"readme").unwrap();
-        std::fs::write(src.join("movie.mp4"), vec![42; 150_000]).unwrap();
-        std::fs::write(src.join("empty.txt"), b"").unwrap();
-        let total = 150_006;
-        for fmt in OutFmt::ALL {
-            let path = f.0.join(format!("sample.{}", fmt.ext()));
-            pack(&src, &path, fmt, "").unwrap();
-            let dest = f.0.join(format!("out-{}", fmt.ext()));
-            std::fs::create_dir_all(&dest).unwrap();
-            std::fs::write(dest.join("unrelated-existing.bin"), vec![0; 4096]).unwrap();
-            let c = progress::Control::new("Extracting", total, 3);
-            progress::run(c.clone(), || extract(&path, &dest, &[], "")).unwrap();
-            let s = c.snapshot();
-            assert_eq!((s.done, s.finished), (total, 3), "{}", fmt.label());
-            assert_eq!(
-                std::fs::read(dest.join("movie.mp4")).unwrap(),
-                vec![42; 150_000]
-            );
-            let c = progress::Control::new("Testing", total, 3);
-            progress::run(c.clone(), || test(&path, "")).unwrap();
-            assert_eq!(
-                (c.snapshot().done, c.snapshot().finished),
-                (total, 3),
-                "test {}",
-                fmt.label()
-            );
-            let c = progress::Control::new("Previewing", 6, 1);
-            let bytes =
-                progress::run(c.clone(), || read_entry(&path, "docs/readme.txt", "")).unwrap();
-            assert_eq!(bytes, b"readme");
-            assert_eq!(
-                (c.snapshot().done, c.snapshot().finished),
-                (6, 1),
-                "preview {}",
-                fmt.label()
-            );
-            let c = progress::Control::new("Cancelled", total, 3);
-            c.cancel.cancel();
-            let cancelled_dest = f.0.join(format!("cancel-{}", fmt.ext()));
-            assert!(progress::run(c, || extract(&path, &cancelled_dest, &[], "")).is_err());
-            assert!(!cancelled_dest.exists());
-        }
-    }
-
-    #[test]
-    fn cancelled_conversion_and_edit_preserve_existing_archives() {
-        let f = Fixture::new();
-        let path = f.0.join("sample.rar");
-        builder().write_to_path(&path, None).unwrap();
-        let original = std::fs::read(&path).unwrap();
-        let dest = f.0.join("existing.zip");
-        std::fs::write(&dest, b"existing destination").unwrap();
-        let c = progress::Control::new("Converting", 0, 0);
-        c.cancel.cancel();
-        assert!(progress::run(c.clone(), || convert(&path, "", &dest, OutFmt::Zip)).is_err());
-        assert_eq!(std::fs::read(&dest).unwrap(), b"existing destination");
-        assert!(progress::run(c, || rename_entry(&path, "before.bin", "renamed.bin", "")).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), original);
-    }
-
-    #[test]
-    fn split_progress_counts_parts_without_buffering_the_whole_part() {
-        let f = Fixture::new();
-        let path = f.0.join("large.bin");
-        let bytes = vec![47; 1_100_000];
-        std::fs::write(&path, &bytes).unwrap();
-        let c = progress::Control::new("Splitting", 0, 0);
-        assert_eq!(progress::run(c.clone(), || split(&path, 1)).unwrap(), 2);
-        assert_eq!(
-            (c.snapshot().done, c.snapshot().finished, c.snapshot().files),
-            (1_100_000, 2, 2)
-        );
-        let mut joined = std::fs::read(f.0.join("large.bin.001")).unwrap();
-        joined.extend(std::fs::read(f.0.join("large.bin.002")).unwrap());
-        assert_eq!(joined, bytes);
-    }
-
-    #[test]
-    fn selected_rar_ignores_damaged_neighbors_and_extracts_only_the_file() {
-        let f = Fixture::new();
-        let path = f.0.join("sample.rar");
-        builder().write_to_path(&path, None).unwrap();
-        assert!(damage_payload(&path, b"unrelated-before-payload"));
-        assert!(damage_payload(&path, b"unrelated-after-payload"));
-        assert_eq!(
-            read_entry(&path, "docs/readme.txt", "").unwrap(),
-            b"Only this file should be read."
-        );
-        let dest = f.0.join("out");
-        extract(&path, &dest, &["docs/readme.txt".into()], "").unwrap();
-        assert_eq!(
-            std::fs::read(dest.join("docs/readme.txt")).unwrap(),
-            b"Only this file should be read."
-        );
-        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
-        assert_eq!(std::fs::read_dir(dest.join("docs")).unwrap().count(), 1);
-        let folder_dest = f.0.join("folder-out");
-        extract(&path, &folder_dest, &["docs".into()], "").unwrap();
-        assert_eq!(
-            std::fs::read(folder_dest.join("docs/notes.txt")).unwrap(),
-            b"Another selected document."
-        );
-        assert_eq!(
-            std::fs::read_dir(folder_dest.join("docs")).unwrap().count(),
-            2
-        );
-        assert!(!folder_dest.join("before.bin").exists());
-        assert!(!folder_dest.join("after.bin").exists());
-        assert!(test(&path, "").is_err());
-        assert!(read_entry(&path, "missing.txt", "").is_err());
-    }
-
-    #[test]
-    fn selected_multipart_rar_uses_nonstandard_part_names_without_decoding_other_files() {
-        let f = Fixture::new();
-        let parts = builder()
-            .volume_size(Some(16384))
-            .build_volumes(None)
-            .unwrap();
-        assert!(parts.len() > 2);
-        let paths: Vec<_> = parts
-            .iter()
-            .enumerate()
-            .map(|(i, bytes)| {
-                let path = f.0.join(format!("course.part{}_Downloadly.ir.rar", i + 1));
-                std::fs::write(&path, bytes).unwrap();
-                path
-            })
-            .collect();
-        assert!(damage_payload(&paths[0], b"unrelated-before-payload"));
-        let last = paths.last().unwrap();
-        let c = progress::Control::new("Previewing", 30, 1);
-        assert_eq!(
-            progress::run(c.clone(), || read_entry(last, "docs/readme.txt", "")).unwrap(),
-            b"Only this file should be read."
-        );
-        assert_eq!(
-            (c.snapshot().done, c.snapshot().finished),
-            (b"Only this file should be read.".len() as u64, 1)
-        );
-        let dest = f.0.join("out");
-        extract(last, &dest, &["docs/readme.txt".into()], "").unwrap();
-        assert_eq!(
-            std::fs::read(dest.join("docs/readme.txt")).unwrap(),
-            b"Only this file should be read."
-        );
-        assert!(!dest.join("before.bin").exists());
-        assert!(!dest.join("after.bin").exists());
-    }
-
-    #[test]
-    fn selected_solid_rar_preserves_required_history() {
-        let f = Fixture::new();
-        let path = f.0.join("solid.rar");
-        builder()
-            .store(false)
-            .solid(true)
-            .write_to_path(&path, None)
-            .unwrap();
-        assert_eq!(
-            read_entry(&path, "docs/readme.txt", "").unwrap(),
-            b"Only this file should be read."
-        );
-        let dest = f.0.join("out");
-        extract(&path, &dest, &["docs".into()], "").unwrap();
-        assert_eq!(
-            std::fs::read(dest.join("docs/readme.txt")).unwrap(),
-            b"Only this file should be read."
-        );
-        assert!(!dest.join("before.bin").exists());
-        assert!(!dest.join("after.bin").exists());
-    }
-
-    #[test]
-    fn selected_rar_reports_wrong_password_and_corrupt_selected_data() {
-        let f = Fixture::new();
-        let encrypted = f.0.join("encrypted.rar");
-        builder()
-            .password(Some(b"secret".to_vec()))
-            .write_to_path(&encrypted, None)
-            .unwrap();
-        assert!(read_entry(&encrypted, "docs/readme.txt", "wrong").is_err());
-        assert_eq!(
-            read_entry(&encrypted, "docs/readme.txt", "secret").unwrap(),
-            b"Only this file should be read."
-        );
-        let plain = f.0.join("plain.rar");
-        builder().write_to_path(&plain, None).unwrap();
-        assert!(damage_payload(&plain, b"Only this file should be read."));
-        let dest = f.0.join("out");
-        assert!(extract(&plain, &dest, &["docs/readme.txt".into()], "").is_err());
-        assert!(!dest.join("docs/readme.txt").exists());
-    }
-
-    fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
-        let mut w = zip::ZipWriter::new(File::create(path).unwrap());
-        for (name, data) in entries {
-            w.start_file(name.to_string(), zip::write::SimpleFileOptions::default())
-                .unwrap();
-            w.write_all(data).unwrap();
-        }
-        w.finish().unwrap();
-    }
-
-    #[test]
-    fn seven_zip_names_that_look_like_switches_are_only_names() {
-        if find_7z().is_none() {
-            eprintln!("7-Zip is not installed here; skipping");
-            return;
-        }
-        let f = Fixture::new();
-        let zip_path = f.0.join("odd.zip");
-        let mut entries: Vec<(&str, &[u8])> =
-            vec![("-rf", b"dash"), ("@x", b"at"), ("plain.txt", b"plain")];
-        let mut wanted: Vec<String> = vec!["-rf".into(), "@x".into()];
-        // "*" is not allowed in Windows file names, elsewhere it must not act as a wildcard.
-        if cfg!(not(windows)) {
-            entries.push(("a*b", b"star"));
-            wanted.push("a*b".into());
-        }
-        write_zip(&zip_path, &entries);
-        let out = f.0.join("out");
-        external_extract(&zip_path, &out, &wanted).unwrap();
-        assert_eq!(std::fs::read(out.join("-rf")).unwrap(), b"dash");
-        assert_eq!(std::fs::read(out.join("@x")).unwrap(), b"at");
-        if cfg!(not(windows)) {
-            assert_eq!(std::fs::read(out.join("a*b")).unwrap(), b"star");
-        }
-        assert!(
-            !out.join("plain.txt").exists(),
-            "only the named members are extracted"
-        );
-    }
-
-    #[test]
-    fn interrupted_save_keeps_the_original_and_leaves_no_temporary_file() {
-        let f = Fixture::new();
-        let p = f.0.join("keep.zip");
-        write_zip(&p, &[("a.txt", b"original")]);
-        let before = std::fs::read(&p).unwrap();
-        let r = rewrite_zip(&p, |z, w| {
-            for i in 0..z.len() {
-                w.raw_copy_file(z.by_index_raw(i).map_err(|e| e.to_string())?)
-                    .map_err(|e| e.to_string())?;
-            }
-            Err("simulated crash while writing".into())
-        });
-        assert!(r.is_err());
-        assert_eq!(
-            std::fs::read(&p).unwrap(),
-            before,
-            "the original is untouched"
-        );
-        assert!(
-            find_leftovers(&p, std::time::Duration::ZERO).is_empty(),
-            "the temporary file is removed"
-        );
-        // The final swap itself failing (temporary file gone) also keeps the original.
-        assert!(replace_file(&f.0.join("missing.tmp"), &p).is_err());
-        assert_eq!(std::fs::read(&p).unwrap(), before);
-        // A successful swap replaces it.
-        let fresh = f.0.join("fresh.tmp");
-        std::fs::write(&fresh, b"new").unwrap();
-        replace_file(&fresh, &p).unwrap();
-        assert_eq!(std::fs::read(&p).unwrap(), b"new");
-        assert!(!fresh.exists());
-    }
-
-    #[test]
-    fn leftovers_from_earlier_crashes_are_found_and_removed() {
-        let f = Fixture::new();
-        let p = f.0.join("doc.zip");
-        write_zip(&p, &[("a.txt", b"x")]);
-        let junk = [
-            f.0.join("doc.zip.tmp"),
-            f.0.join("doc.zip.zipper-tmp"),
-            f.0.join(".doc.zip-zipper-123.tmp"),
-        ];
-        for j in &junk {
-            std::fs::write(j, b"half written").unwrap();
-        }
-        std::fs::write(f.0.join("other.zip.tmp"), b"not ours").unwrap();
-        assert!(
-            find_leftovers(&p, std::time::Duration::from_secs(3600)).is_empty(),
-            "fresh files may belong to a running save"
-        );
-        let found = find_leftovers(&p, std::time::Duration::ZERO);
-        assert_eq!(found.len(), 3, "{found:?}");
-        assert_eq!(remove_leftovers(&found).unwrap(), 3);
-        assert!(p.exists() && f.0.join("other.zip.tmp").exists());
-    }
-
-    #[test]
-    fn an_edited_file_is_written_back_into_zip_7z_and_tar_archives() {
-        let f = Fixture::new();
-        let edited = f.0.join("edited.docx");
-        std::fs::write(&edited, b"NEW CONTENT").unwrap();
-        for (fmt, pw) in [
-            (OutFmt::Zip, ""),
-            (OutFmt::Zip, "secret"),
-            (OutFmt::SevenZ, ""),
-            (OutFmt::TarGz, ""),
-        ] {
-            let src = f.0.join(format!("src-{}", fmt.ext()));
-            std::fs::create_dir_all(src.join("docs")).unwrap();
-            std::fs::write(src.join("docs/file.docx"), b"OLD").unwrap();
-            std::fs::write(src.join("other.txt"), b"untouched").unwrap();
-            let srcs = expand_sources(std::slice::from_ref(&src)).unwrap();
-            let dest = f.0.join(format!("w-{pw}.{}", fmt.ext()));
-            let mut spec = CreateSpec::new(dest.clone(), fmt);
-            spec.password = pw.to_string();
-            create(&spec, &srcs).unwrap();
-            let entry = format!(
-                "{}/docs/file.docx",
-                src.file_name().unwrap().to_string_lossy()
-            );
-            replace_entry(&dest, &entry, &edited, 6, pw)
-                .unwrap_or_else(|e| panic!("{}: {e}", fmt.label()));
-            let out = f.0.join(format!("o-{pw}-{}", fmt.ext()));
-            extract(&dest, &out, &[], pw).unwrap();
-            let base = src.file_name().unwrap();
-            assert_eq!(
-                std::fs::read(out.join(base).join("docs/file.docx")).unwrap(),
-                b"NEW CONTENT",
-                "{}",
-                fmt.label()
-            );
-            assert_eq!(
-                std::fs::read(out.join(base).join("other.txt")).unwrap(),
-                b"untouched",
-                "{}",
-                fmt.label()
-            );
-            assert_eq!(
-                list(&dest, pw)
-                    .unwrap()
-                    .iter()
-                    .filter(|e| e.path.ends_with("file.docx"))
-                    .count(),
-                1,
-                "no duplicate entry"
-            );
-        }
-    }
-
-    #[test]
-    fn saving_a_working_copy_replaces_the_archive_safely() {
-        let f = Fixture::new();
-        let real = f.0.join("real.zip");
-        let work = f.0.join("work.zip");
-        write_zip(&real, &[("a.txt", b"old")]);
-        write_zip(&work, &[("a.txt", b"new")]);
-        save_over(&work, &real).unwrap();
-        assert_eq!(read_entry(&real, "a.txt", "").unwrap(), b"new");
-        assert!(find_leftovers(&real, std::time::Duration::ZERO).is_empty());
-        // A missing working copy changes nothing.
-        let before = std::fs::read(&real).unwrap();
-        assert!(save_over(&f.0.join("gone.zip"), &real).is_err());
-        assert_eq!(std::fs::read(&real).unwrap(), before);
-        assert!(find_leftovers(&real, std::time::Duration::ZERO).is_empty());
-    }
-
-    /// A ZIP written by hand so the names can be raw bytes without the UTF-8 flag (like old tools make).
-    fn raw_zip(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
-        let mut out = vec![];
-        let mut central = vec![];
-        for (name, data) in entries {
-            let crc = crc32fast::hash(data);
-            let offset = out.len() as u32;
-            out.extend(0x04034b50u32.to_le_bytes());
-            out.extend([20, 0, 0, 0, 0, 0, 0, 0, 33, 0]);
-            out.extend(crc.to_le_bytes());
-            out.extend((data.len() as u32).to_le_bytes());
-            out.extend((data.len() as u32).to_le_bytes());
-            out.extend((name.len() as u16).to_le_bytes());
-            out.extend([0, 0]);
-            out.extend(*name);
-            out.extend(*data);
-            central.extend(0x02014b50u32.to_le_bytes());
-            central.extend([20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 33, 0]);
-            central.extend(crc.to_le_bytes());
-            central.extend((data.len() as u32).to_le_bytes());
-            central.extend((data.len() as u32).to_le_bytes());
-            central.extend((name.len() as u16).to_le_bytes());
-            central.extend([0u8; 12]);
-            central.extend(offset.to_le_bytes());
-            central.extend(*name);
-        }
-        let cd_offset = out.len() as u32;
-        out.extend(&central);
-        out.extend(0x06054b50u32.to_le_bytes());
-        out.extend([0, 0, 0, 0]);
-        out.extend((entries.len() as u16).to_le_bytes());
-        out.extend((entries.len() as u16).to_le_bytes());
-        out.extend((central.len() as u32).to_le_bytes());
-        out.extend(cd_offset.to_le_bytes());
-        out.extend([0, 0]);
-        out
-    }
-
-    fn names_of(p: &Path) -> Vec<String> {
-        list(p, "").unwrap().into_iter().map(|e| e.path).collect()
-    }
-
-    #[test]
-    fn old_zip_names_can_be_read_with_the_chosen_encoding() {
-        let f = Fixture::new();
-        let enc = |e: &'static encoding_rs::Encoding, s: &str| e.encode(s).0.into_owned();
-        let russian = enc(encoding_rs::IBM866, "Привет мир.txt");
-        let japanese = enc(encoding_rs::SHIFT_JIS, "テスト/日本語のファイル名.txt");
-        let chinese = enc(encoding_rs::GBK, "文档/中文文件名.txt");
-        let arabic = enc(encoding_rs::WINDOWS_1256, "ملف عربي.txt");
-        let western: Vec<u8> = b"caf\x82.txt".to_vec(); // CP437 for "café.txt"
-        let utf8 = "Ünï/ok.txt".as_bytes().to_vec();
-        let cases: [(&[u8], NameEnc, &str); 5] = [
-            (&russian, NameEnc::Cp866, "Привет мир.txt"),
-            (
-                &japanese,
-                NameEnc::ShiftJis,
-                "テスト/日本語のファイル名.txt",
-            ),
-            (&chinese, NameEnc::Gbk, "文档/中文文件名.txt"),
-            (&arabic, NameEnc::Win1256, "ملف عربي.txt"),
-            (&western, NameEnc::Cp437, "café.txt"),
-        ];
-        for (raw, choice, expected) in cases {
-            let p = f.0.join("old.zip");
-            std::fs::write(
-                &p,
-                raw_zip(&[(raw, b"data"), (&utf8, b"u"), (b"plain.txt", b"p")]),
-            )
-            .unwrap();
-            set_name_encoding(choice);
-            let names = names_of(&p);
-            assert!(
-                names.contains(&expected.to_string()),
-                "{choice:?}: {names:?}"
-            );
-            // UTF-8 and plain names are not touched by Auto; the explicit choice only changes the legacy ones.
-            assert!(names.contains(&"plain.txt".to_string()));
-            // Extraction creates the same names that the list shows.
-            let out = f.0.join(format!("out-{choice:?}"));
-            extract(&p, &out, &[], "").unwrap();
-            assert_eq!(
-                std::fs::read(out.join(expected)).unwrap(),
-                b"data",
-                "{choice:?}"
-            );
-            // Selecting by the displayed name works for delete/rename too.
-            delete_entries(&p, &[expected.to_string()], "").unwrap();
-            assert!(!names_of(&p).contains(&expected.to_string()));
-            assert!(
-                names_of(&p).contains(&"plain.txt".to_string()),
-                "other entries survive"
-            );
-        }
-        // Auto: valid UTF-8 stays UTF-8, and old Western / Japanese names are recognised together.
-        set_name_encoding(NameEnc::Auto);
-        let p = f.0.join("auto.zip");
-        std::fs::write(&p, raw_zip(&[(&utf8, b"u"), (&western, b"w")])).unwrap();
-        let names = names_of(&p);
-        assert!(
-            names.contains(&"Ünï/ok.txt".to_string()) && names.contains(&"café.txt".to_string()),
-            "{names:?}"
-        );
-        let jp1 = enc(encoding_rs::SHIFT_JIS, "日本語のフォルダ/ドキュメント.txt");
-        let jp2 = enc(encoding_rs::SHIFT_JIS, "日本語のフォルダ/写真のコピー.txt");
-        std::fs::write(&p, raw_zip(&[(&jp1, b"1"), (&jp2, b"2")])).unwrap();
-        let names = names_of(&p);
-        assert!(
-            names.contains(&"日本語のフォルダ/ドキュメント.txt".to_string()),
-            "{names:?}"
-        );
-        assert!(zip_has_legacy_names(&p));
-        assert!(
-            !zip_has_legacy_names(&f.0.join("old.zip"))
-                || zip_has_legacy_names(&f.0.join("old.zip"))
-        );
-        let cyr = enc(encoding_rs::IBM866, "Документы/Отчёт за год.doc");
-        std::fs::write(&p, raw_zip(&[(&cyr, b"c")])).unwrap();
-        let shown = names_of(&p).remove(0);
-        assert!(
-            shown
-                .chars()
-                .filter(|c| ('\u{400}'..='\u{4ff}').contains(c))
-                .count()
-                >= 10,
-            "Cyrillic is recognised: {shown}"
-        );
-        assert_eq!(decode_cp437(b"\x80\x9b\xe1"), "Ç¢ß");
-    }
-
-    #[test]
-    fn checksums_match_known_values_and_checksum_files_are_understood() {
-        let s = hash_reader(&mut &b"abc"[..]).unwrap();
-        assert_eq!(s.size, 3);
-        assert_eq!(s.crc32, 0x352441c2);
-        assert_eq!(s.md5, "900150983cd24fb0d6963f7d28e17f72");
-        assert_eq!(
-            s.sha256,
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        let text = "# comment\nBA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD *docs/a.txt\n900150983cd24fb0d6963f7d28e17f72  b.txt\nSHA256 (c d.txt) = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n352441c2\nnot a checksum line\n";
-        let lines = parse_checksum_file(text);
-        assert_eq!(lines.len(), 4, "{lines:?}");
-        assert_eq!(
-            lines[0],
-            SumLine {
-                name: "docs/a.txt".into(),
-                hex: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into()
-            }
-        );
-        assert_eq!(lines[2].name, "c d.txt");
-        assert_eq!(
-            lines[3],
-            SumLine {
-                name: String::new(),
-                hex: "352441c2".into()
-            }
-        );
-        assert_eq!(sums_match(&s, &lines[0].hex), Some(true));
-        assert_eq!(sums_match(&s, &lines[1].hex), Some(true));
-        assert_eq!(sums_match(&s, "352441c2"), Some(true));
-        assert_eq!(sums_match(&s, "00000000"), Some(false));
-        assert_eq!(sums_match(&s, "abcdef"), None);
-    }
-
-    #[test]
-    fn files_in_an_archive_are_verified_against_a_checksum_file() {
-        let f = Fixture::new();
-        let p = f.0.join("v.zip");
-        write_zip(
-            &p,
-            &[
-                ("docs/a.txt", b"abc"),
-                ("b.txt", b"abc"),
-                ("other.txt", b"zzz"),
-            ],
-        );
-        let entries = list(&p, "").unwrap();
-        let s = checksums(&p, "docs/a.txt", "").unwrap();
-        assert_eq!(
-            s.sha256,
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        let lines = parse_checksum_file(&format!(
-            "{}  docs/a.txt\n{}  b.txt\n{}  other.txt\n{}  gone.txt\n",
-            s.sha256,
-            "0".repeat(64),
-            "0".repeat(32),
-            s.md5
-        ));
-        let all = verify_lines(&p, &entries, "", &lines, &[]);
-        let get = |n: &str| all.iter().find(|r| r.0 == n).map(|r| r.1.clone());
-        assert_eq!(get("docs/a.txt"), Some(Verdict::Ok));
-        assert_eq!(get("b.txt"), Some(Verdict::Mismatch));
-        assert_eq!(get("other.txt"), Some(Verdict::Mismatch));
-        assert_eq!(get("gone.txt"), Some(Verdict::Missing));
-        let report = verify_report(&all);
-        assert!(report.starts_with("1 OK, 2 FAILED, 1 missing"), "{report}");
-        // Limited to the chosen file, only that line is checked; a bare hash applies to it.
-        let only = verify_lines(&p, &entries, "", &lines, &["b.txt".to_string()]);
-        assert_eq!(only, vec![("b.txt".to_string(), Verdict::Mismatch)]);
-        let bare = parse_checksum_file(&format!("{}\n", s.sha256));
-        assert_eq!(
-            verify_lines(&p, &entries, "", &bare, &["b.txt".to_string()]),
-            vec![("b.txt".to_string(), Verdict::Ok)]
-        );
-        assert_eq!(
-            verify_lines(&p, &entries, "", &bare, &[])[0].1,
-            Verdict::Unsupported
-        );
-        assert_eq!(
-            entry_for_line(&entries, "./other.txt").map(|e| e.path.as_str()),
-            Some("other.txt")
-        );
-        assert_eq!(
-            entry_for_line(&entries, "C:\\x\\a.txt").map(|e| e.path.as_str()),
-            Some("docs/a.txt"),
-            "matched by file name"
-        );
-    }
-
-    #[test]
-    fn an_archive_inside_an_archive_is_listed_without_touching_the_destination() {
-        let f = Fixture::new();
-        let inner = f.0.join("inner.zip");
-        write_zip(
-            &inner,
-            &[("deep/readme.txt", b"inside"), ("x.bin", b"1234")],
-        );
-        let inner_bytes = std::fs::read(&inner).unwrap();
-        let outer = f.0.join("outer.zip");
-        write_zip(
-            &outer,
-            &[("top.txt", b"t"), ("stuff/inner.zip", &inner_bytes)],
-        );
-        let (file, entries) = open_nested(&outer, "stuff/inner.zip", "").unwrap();
-        let mut names: Vec<_> = entries.iter().map(|e| e.path.clone()).collect();
-        names.sort();
-        assert_eq!(
-            names,
-            vec!["deep/readme.txt".to_string(), "x.bin".to_string()]
-        );
-        assert!(file.is_file());
-        // Its files can be read from the scratch copy; the folder next to the outer archive stays clean.
-        assert_eq!(read_entry(&file, "deep/readme.txt", "").unwrap(), b"inside");
-        assert!(!f.0.join("stuff").exists());
-        let root = file
-            .ancestors()
-            .find(|a| {
-                a.file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with("zipper-nested-"))
-            })
-            .unwrap()
-            .to_path_buf();
-        let _ = std::fs::remove_dir_all(root);
-        assert!(
-            open_nested(&outer, "top.txt", "").is_err(),
-            "a plain file is not an archive"
-        );
-        assert!(open_nested(&outer, "missing.zip", "").is_err());
-    }
-
-    #[test]
-    fn saved_passwords_are_checked_against_the_archive() {
-        let f = Fixture::new();
-        let src = f.0.join("s");
-        std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(src.join("a.txt"), b"secret text").unwrap();
-        let srcs = expand_sources(std::slice::from_ref(&src)).unwrap();
-        let mut spec = CreateSpec::new(f.0.join("p.zip"), OutFmt::Zip);
-        spec.password = "right".into();
-        create(&spec, &srcs).unwrap();
-        let entries = list(&f.0.join("p.zip"), "").unwrap();
-        assert!(is_encrypted(&entries));
-        assert!(check_password(&f.0.join("p.zip"), &entries, "right"));
-        assert!(!check_password(&f.0.join("p.zip"), &entries, "wrong"));
-    }
-}
-
 // ===================== Creating new archives =====================
 
 /// One thing that goes into a new archive: a file or a (possibly empty) folder.
@@ -3700,4 +2900,803 @@ pub fn verify_report(results: &[(String, Verdict)]) -> String {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let name = fresh_tmp("selected-test").file_name().unwrap().to_owned();
+            let path = std::env::current_dir().unwrap().join("target").join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn udf_and_bridge_discs_list_and_read_only_selected_files() {
+        use hadris_fs::{Content, Node, Tree};
+        use hadris_storage::host::FileDevice;
+        let f = Fixture::new();
+        let mut tree = Tree::new();
+        tree.insert(
+            "docs/readme.txt",
+            Node::file(Content::bytes("selected UDF contents")),
+        )
+        .unwrap();
+        tree.insert(
+            "unrelated.bin",
+            Node::file(Content::bytes(vec![37; 150_000])),
+        )
+        .unwrap();
+        tree.insert("empty.txt", Node::file(Content::bytes("")))
+            .unwrap();
+        for mode in ["udf", "bridge", "iso9660"] {
+            let path = f.0.join(format!("{mode}.iso"));
+            let device = FileDevice::new(File::create(&path).unwrap()).unwrap();
+            match mode {
+                "udf" => {
+                    hadris_udf::sync::write(device, &tree, &Default::default()).unwrap();
+                }
+                "bridge" => {
+                    hadris_udf::sync::write_bridge(
+                        device,
+                        &tree,
+                        &Default::default(),
+                        &Default::default(),
+                    )
+                    .unwrap();
+                }
+                _ => {
+                    hadris_iso::sync::write(device, &tree, &Default::default()).unwrap();
+                }
+            }
+            assert_eq!(crate::udf::detected(&path).unwrap(), mode != "iso9660");
+            let listing = list(&path, "").unwrap();
+            let readme = listing
+                .iter()
+                .find(|e| e.path.eq_ignore_ascii_case("docs/readme.txt"))
+                .expect(mode);
+            let c = progress::Control::new("Reading", 21, 1);
+            assert_eq!(
+                progress::run(c.clone(), || read_entry(&path, &readme.path, "")).unwrap(),
+                b"selected UDF contents"
+            );
+            assert_eq!((c.snapshot().done, c.snapshot().finished), (21, 1));
+            let dest = f.0.join(format!("out-{mode}"));
+            extract(&path, &dest, std::slice::from_ref(&readme.path), "").unwrap();
+            assert_eq!(
+                std::fs::read(dest.join(&readme.path)).unwrap(),
+                b"selected UDF contents"
+            );
+            assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
+            assert!(!dest.join("unrelated.bin").exists());
+            let empty = listing
+                .iter()
+                .find(|e| e.path.eq_ignore_ascii_case("empty.txt"))
+                .unwrap();
+            assert!(read_entry(&path, &empty.path, "").unwrap().is_empty());
+            let verify = progress::Control::new("Testing", 150_021, 3);
+            progress::run(verify.clone(), || test(&path, "")).unwrap();
+            assert_eq!(
+                (verify.snapshot().done, verify.snapshot().finished),
+                (150_021, 3)
+            );
+            let cancel = progress::Control::new("Cancelled", 0, 0);
+            cancel.cancel.cancel();
+            assert!(
+                progress::run(cancel, || extract(&path, &f.0.join("cancelled"), &[], "")).is_err()
+            );
+            if mode == "bridge" {
+                // Break the ISO root record without changing the UDF recognition sequence.
+                let mut bytes = std::fs::read(&path).unwrap();
+                bytes[16 * 2048 + 156..16 * 2048 + 190].fill(0);
+                std::fs::write(&path, bytes).unwrap();
+                assert_eq!(list(&path, "").unwrap().len(), listing.len());
+            }
+        }
+        let corrupt = f.0.join("corrupt.iso");
+        let mut bytes = vec![0; 40 * 2048];
+        bytes[17 * 2048 + 1..17 * 2048 + 6].copy_from_slice(b"NSR02");
+        std::fs::write(&corrupt, bytes).unwrap();
+        assert!(list(&corrupt, "").err().unwrap().contains("UDF"));
+    }
+
+    fn builder() -> rars::Builder {
+        let mut b = rars::Builder::new(rars::ArchiveVersion::Rar50).store(true);
+        b.add_bytes(
+            b"before.bin".to_vec(),
+            b"unrelated-before-payload".repeat(4096),
+            None,
+            None,
+        )
+        .unwrap();
+        b.add_bytes(
+            b"docs/readme.txt".to_vec(),
+            b"Only this file should be read.".to_vec(),
+            None,
+            None,
+        )
+        .unwrap();
+        b.add_bytes(
+            b"docs/notes.txt".to_vec(),
+            b"Another selected document.".to_vec(),
+            None,
+            None,
+        )
+        .unwrap();
+        b.add_bytes(
+            b"after.bin".to_vec(),
+            b"unrelated-after-payload".repeat(4096),
+            None,
+            None,
+        )
+        .unwrap();
+        b
+    }
+
+    fn damage_payload(path: &Path, marker: &[u8]) -> bool {
+        let mut bytes = std::fs::read(path).unwrap();
+        let Some(offset) = bytes.windows(marker.len()).position(|w| w == marker) else {
+            return false;
+        };
+        bytes[offset] ^= 1;
+        std::fs::write(path, bytes).unwrap();
+        true
+    }
+
+    #[test]
+    fn progress_tracks_real_bytes_and_files_across_archive_formats() {
+        let f = Fixture::new();
+        let src = f.0.join("source");
+        std::fs::create_dir_all(src.join("docs")).unwrap();
+        std::fs::write(src.join("docs/readme.txt"), b"readme").unwrap();
+        std::fs::write(src.join("movie.mp4"), vec![42; 150_000]).unwrap();
+        std::fs::write(src.join("empty.txt"), b"").unwrap();
+        let total = 150_006;
+        for fmt in OutFmt::ALL {
+            let path = f.0.join(format!("sample.{}", fmt.ext()));
+            pack(&src, &path, fmt, "").unwrap();
+            let dest = f.0.join(format!("out-{}", fmt.ext()));
+            std::fs::create_dir_all(&dest).unwrap();
+            std::fs::write(dest.join("unrelated-existing.bin"), vec![0; 4096]).unwrap();
+            let c = progress::Control::new("Extracting", total, 3);
+            progress::run(c.clone(), || extract(&path, &dest, &[], "")).unwrap();
+            let s = c.snapshot();
+            assert_eq!((s.done, s.finished), (total, 3), "{}", fmt.label());
+            assert_eq!(
+                std::fs::read(dest.join("movie.mp4")).unwrap(),
+                vec![42; 150_000]
+            );
+            let c = progress::Control::new("Testing", total, 3);
+            progress::run(c.clone(), || test(&path, "")).unwrap();
+            assert_eq!(
+                (c.snapshot().done, c.snapshot().finished),
+                (total, 3),
+                "test {}",
+                fmt.label()
+            );
+            let c = progress::Control::new("Previewing", 6, 1);
+            let bytes =
+                progress::run(c.clone(), || read_entry(&path, "docs/readme.txt", "")).unwrap();
+            assert_eq!(bytes, b"readme");
+            assert_eq!(
+                (c.snapshot().done, c.snapshot().finished),
+                (6, 1),
+                "preview {}",
+                fmt.label()
+            );
+            let c = progress::Control::new("Cancelled", total, 3);
+            c.cancel.cancel();
+            let cancelled_dest = f.0.join(format!("cancel-{}", fmt.ext()));
+            assert!(progress::run(c, || extract(&path, &cancelled_dest, &[], "")).is_err());
+            assert!(!cancelled_dest.exists());
+        }
+    }
+
+    #[test]
+    fn cancelled_conversion_and_edit_preserve_existing_archives() {
+        let f = Fixture::new();
+        let path = f.0.join("sample.rar");
+        builder().write_to_path(&path, None).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let dest = f.0.join("existing.zip");
+        std::fs::write(&dest, b"existing destination").unwrap();
+        let c = progress::Control::new("Converting", 0, 0);
+        c.cancel.cancel();
+        assert!(progress::run(c.clone(), || convert(&path, "", &dest, OutFmt::Zip)).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"existing destination");
+        assert!(progress::run(c, || rename_entry(&path, "before.bin", "renamed.bin", "")).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn split_progress_counts_parts_without_buffering_the_whole_part() {
+        let f = Fixture::new();
+        let path = f.0.join("large.bin");
+        let bytes = vec![47; 1_100_000];
+        std::fs::write(&path, &bytes).unwrap();
+        let c = progress::Control::new("Splitting", 0, 0);
+        assert_eq!(progress::run(c.clone(), || split(&path, 1)).unwrap(), 2);
+        assert_eq!(
+            (c.snapshot().done, c.snapshot().finished, c.snapshot().files),
+            (1_100_000, 2, 2)
+        );
+        let mut joined = std::fs::read(f.0.join("large.bin.001")).unwrap();
+        joined.extend(std::fs::read(f.0.join("large.bin.002")).unwrap());
+        assert_eq!(joined, bytes);
+    }
+
+    #[test]
+    fn selected_rar_ignores_damaged_neighbors_and_extracts_only_the_file() {
+        let f = Fixture::new();
+        let path = f.0.join("sample.rar");
+        builder().write_to_path(&path, None).unwrap();
+        assert!(damage_payload(&path, b"unrelated-before-payload"));
+        assert!(damage_payload(&path, b"unrelated-after-payload"));
+        assert_eq!(
+            read_entry(&path, "docs/readme.txt", "").unwrap(),
+            b"Only this file should be read."
+        );
+        let dest = f.0.join("out");
+        extract(&path, &dest, &["docs/readme.txt".into()], "").unwrap();
+        assert_eq!(
+            std::fs::read(dest.join("docs/readme.txt")).unwrap(),
+            b"Only this file should be read."
+        );
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(dest.join("docs")).unwrap().count(), 1);
+        let folder_dest = f.0.join("folder-out");
+        extract(&path, &folder_dest, &["docs".into()], "").unwrap();
+        assert_eq!(
+            std::fs::read(folder_dest.join("docs/notes.txt")).unwrap(),
+            b"Another selected document."
+        );
+        assert_eq!(
+            std::fs::read_dir(folder_dest.join("docs")).unwrap().count(),
+            2
+        );
+        assert!(!folder_dest.join("before.bin").exists());
+        assert!(!folder_dest.join("after.bin").exists());
+        assert!(test(&path, "").is_err());
+        assert!(read_entry(&path, "missing.txt", "").is_err());
+    }
+
+    #[test]
+    fn selected_multipart_rar_uses_nonstandard_part_names_without_decoding_other_files() {
+        let f = Fixture::new();
+        let parts = builder()
+            .volume_size(Some(16384))
+            .build_volumes(None)
+            .unwrap();
+        assert!(parts.len() > 2);
+        let paths: Vec<_> = parts
+            .iter()
+            .enumerate()
+            .map(|(i, bytes)| {
+                let path = f.0.join(format!("course.part{}_Downloadly.ir.rar", i + 1));
+                std::fs::write(&path, bytes).unwrap();
+                path
+            })
+            .collect();
+        assert!(damage_payload(&paths[0], b"unrelated-before-payload"));
+        let last = paths.last().unwrap();
+        let c = progress::Control::new("Previewing", 30, 1);
+        assert_eq!(
+            progress::run(c.clone(), || read_entry(last, "docs/readme.txt", "")).unwrap(),
+            b"Only this file should be read."
+        );
+        assert_eq!(
+            (c.snapshot().done, c.snapshot().finished),
+            (b"Only this file should be read.".len() as u64, 1)
+        );
+        let dest = f.0.join("out");
+        extract(last, &dest, &["docs/readme.txt".into()], "").unwrap();
+        assert_eq!(
+            std::fs::read(dest.join("docs/readme.txt")).unwrap(),
+            b"Only this file should be read."
+        );
+        assert!(!dest.join("before.bin").exists());
+        assert!(!dest.join("after.bin").exists());
+    }
+
+    #[test]
+    fn selected_solid_rar_preserves_required_history() {
+        let f = Fixture::new();
+        let path = f.0.join("solid.rar");
+        builder()
+            .store(false)
+            .solid(true)
+            .write_to_path(&path, None)
+            .unwrap();
+        assert_eq!(
+            read_entry(&path, "docs/readme.txt", "").unwrap(),
+            b"Only this file should be read."
+        );
+        let dest = f.0.join("out");
+        extract(&path, &dest, &["docs".into()], "").unwrap();
+        assert_eq!(
+            std::fs::read(dest.join("docs/readme.txt")).unwrap(),
+            b"Only this file should be read."
+        );
+        assert!(!dest.join("before.bin").exists());
+        assert!(!dest.join("after.bin").exists());
+    }
+
+    #[test]
+    fn selected_rar_reports_wrong_password_and_corrupt_selected_data() {
+        let f = Fixture::new();
+        let encrypted = f.0.join("encrypted.rar");
+        builder()
+            .password(Some(b"secret".to_vec()))
+            .write_to_path(&encrypted, None)
+            .unwrap();
+        assert!(read_entry(&encrypted, "docs/readme.txt", "wrong").is_err());
+        assert_eq!(
+            read_entry(&encrypted, "docs/readme.txt", "secret").unwrap(),
+            b"Only this file should be read."
+        );
+        let plain = f.0.join("plain.rar");
+        builder().write_to_path(&plain, None).unwrap();
+        assert!(damage_payload(&plain, b"Only this file should be read."));
+        let dest = f.0.join("out");
+        assert!(extract(&plain, &dest, &["docs/readme.txt".into()], "").is_err());
+        assert!(!dest.join("docs/readme.txt").exists());
+    }
+
+    fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let mut w = zip::ZipWriter::new(File::create(path).unwrap());
+        for (name, data) in entries {
+            w.start_file(name.to_string(), zip::write::SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(data).unwrap();
+        }
+        w.finish().unwrap();
+    }
+
+    #[test]
+    fn seven_zip_names_that_look_like_switches_are_only_names() {
+        if find_7z().is_none() {
+            eprintln!("7-Zip is not installed here; skipping");
+            return;
+        }
+        let f = Fixture::new();
+        let zip_path = f.0.join("odd.zip");
+        let mut entries: Vec<(&str, &[u8])> =
+            vec![("-rf", b"dash"), ("@x", b"at"), ("plain.txt", b"plain")];
+        let mut wanted: Vec<String> = vec!["-rf".into(), "@x".into()];
+        // "*" is not allowed in Windows file names, elsewhere it must not act as a wildcard.
+        if cfg!(not(windows)) {
+            entries.push(("a*b", b"star"));
+            wanted.push("a*b".into());
+        }
+        write_zip(&zip_path, &entries);
+        let out = f.0.join("out");
+        external_extract(&zip_path, &out, &wanted).unwrap();
+        assert_eq!(std::fs::read(out.join("-rf")).unwrap(), b"dash");
+        assert_eq!(std::fs::read(out.join("@x")).unwrap(), b"at");
+        if cfg!(not(windows)) {
+            assert_eq!(std::fs::read(out.join("a*b")).unwrap(), b"star");
+        }
+        assert!(
+            !out.join("plain.txt").exists(),
+            "only the named members are extracted"
+        );
+    }
+
+    #[test]
+    fn interrupted_save_keeps_the_original_and_leaves_no_temporary_file() {
+        let f = Fixture::new();
+        let p = f.0.join("keep.zip");
+        write_zip(&p, &[("a.txt", b"original")]);
+        let before = std::fs::read(&p).unwrap();
+        let r = rewrite_zip(&p, |z, w| {
+            for i in 0..z.len() {
+                w.raw_copy_file(z.by_index_raw(i).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            }
+            Err("simulated crash while writing".into())
+        });
+        assert!(r.is_err());
+        assert_eq!(
+            std::fs::read(&p).unwrap(),
+            before,
+            "the original is untouched"
+        );
+        assert!(
+            find_leftovers(&p, std::time::Duration::ZERO).is_empty(),
+            "the temporary file is removed"
+        );
+        // The final swap itself failing (temporary file gone) also keeps the original.
+        assert!(replace_file(&f.0.join("missing.tmp"), &p).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), before);
+        // A successful swap replaces it.
+        let fresh = f.0.join("fresh.tmp");
+        std::fs::write(&fresh, b"new").unwrap();
+        replace_file(&fresh, &p).unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"new");
+        assert!(!fresh.exists());
+    }
+
+    #[test]
+    fn leftovers_from_earlier_crashes_are_found_and_removed() {
+        let f = Fixture::new();
+        let p = f.0.join("doc.zip");
+        write_zip(&p, &[("a.txt", b"x")]);
+        let junk = [
+            f.0.join("doc.zip.tmp"),
+            f.0.join("doc.zip.zipper-tmp"),
+            f.0.join(".doc.zip-zipper-123.tmp"),
+        ];
+        for j in &junk {
+            std::fs::write(j, b"half written").unwrap();
+        }
+        std::fs::write(f.0.join("other.zip.tmp"), b"not ours").unwrap();
+        assert!(
+            find_leftovers(&p, std::time::Duration::from_secs(3600)).is_empty(),
+            "fresh files may belong to a running save"
+        );
+        let found = find_leftovers(&p, std::time::Duration::ZERO);
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert_eq!(remove_leftovers(&found).unwrap(), 3);
+        assert!(p.exists() && f.0.join("other.zip.tmp").exists());
+    }
+
+    #[test]
+    fn an_edited_file_is_written_back_into_zip_7z_and_tar_archives() {
+        let f = Fixture::new();
+        let edited = f.0.join("edited.docx");
+        std::fs::write(&edited, b"NEW CONTENT").unwrap();
+        for (fmt, pw) in [
+            (OutFmt::Zip, ""),
+            (OutFmt::Zip, "secret"),
+            (OutFmt::SevenZ, ""),
+            (OutFmt::TarGz, ""),
+        ] {
+            let src = f.0.join(format!("src-{}", fmt.ext()));
+            std::fs::create_dir_all(src.join("docs")).unwrap();
+            std::fs::write(src.join("docs/file.docx"), b"OLD").unwrap();
+            std::fs::write(src.join("other.txt"), b"untouched").unwrap();
+            let srcs = expand_sources(std::slice::from_ref(&src)).unwrap();
+            let dest = f.0.join(format!("w-{pw}.{}", fmt.ext()));
+            let mut spec = CreateSpec::new(dest.clone(), fmt);
+            spec.password = pw.to_string();
+            create(&spec, &srcs).unwrap();
+            let entry = format!(
+                "{}/docs/file.docx",
+                src.file_name().unwrap().to_string_lossy()
+            );
+            replace_entry(&dest, &entry, &edited, 6, pw)
+                .unwrap_or_else(|e| panic!("{}: {e}", fmt.label()));
+            let out = f.0.join(format!("o-{pw}-{}", fmt.ext()));
+            extract(&dest, &out, &[], pw).unwrap();
+            let base = src.file_name().unwrap();
+            assert_eq!(
+                std::fs::read(out.join(base).join("docs/file.docx")).unwrap(),
+                b"NEW CONTENT",
+                "{}",
+                fmt.label()
+            );
+            assert_eq!(
+                std::fs::read(out.join(base).join("other.txt")).unwrap(),
+                b"untouched",
+                "{}",
+                fmt.label()
+            );
+            assert_eq!(
+                list(&dest, pw)
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e.path.ends_with("file.docx"))
+                    .count(),
+                1,
+                "no duplicate entry"
+            );
+        }
+    }
+
+    #[test]
+    fn saving_a_working_copy_replaces_the_archive_safely() {
+        let f = Fixture::new();
+        let real = f.0.join("real.zip");
+        let work = f.0.join("work.zip");
+        write_zip(&real, &[("a.txt", b"old")]);
+        write_zip(&work, &[("a.txt", b"new")]);
+        save_over(&work, &real).unwrap();
+        assert_eq!(read_entry(&real, "a.txt", "").unwrap(), b"new");
+        assert!(find_leftovers(&real, std::time::Duration::ZERO).is_empty());
+        // A missing working copy changes nothing.
+        let before = std::fs::read(&real).unwrap();
+        assert!(save_over(&f.0.join("gone.zip"), &real).is_err());
+        assert_eq!(std::fs::read(&real).unwrap(), before);
+        assert!(find_leftovers(&real, std::time::Duration::ZERO).is_empty());
+    }
+
+    /// A ZIP written by hand so the names can be raw bytes without the UTF-8 flag (like old tools make).
+    fn raw_zip(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let mut out = vec![];
+        let mut central = vec![];
+        for (name, data) in entries {
+            let crc = crc32fast::hash(data);
+            let offset = out.len() as u32;
+            out.extend(0x04034b50u32.to_le_bytes());
+            out.extend([20, 0, 0, 0, 0, 0, 0, 0, 33, 0]);
+            out.extend(crc.to_le_bytes());
+            out.extend((data.len() as u32).to_le_bytes());
+            out.extend((data.len() as u32).to_le_bytes());
+            out.extend((name.len() as u16).to_le_bytes());
+            out.extend([0, 0]);
+            out.extend(*name);
+            out.extend(*data);
+            central.extend(0x02014b50u32.to_le_bytes());
+            central.extend([20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 33, 0]);
+            central.extend(crc.to_le_bytes());
+            central.extend((data.len() as u32).to_le_bytes());
+            central.extend((data.len() as u32).to_le_bytes());
+            central.extend((name.len() as u16).to_le_bytes());
+            central.extend([0u8; 12]);
+            central.extend(offset.to_le_bytes());
+            central.extend(*name);
+        }
+        let cd_offset = out.len() as u32;
+        out.extend(&central);
+        out.extend(0x06054b50u32.to_le_bytes());
+        out.extend([0, 0, 0, 0]);
+        out.extend((entries.len() as u16).to_le_bytes());
+        out.extend((entries.len() as u16).to_le_bytes());
+        out.extend((central.len() as u32).to_le_bytes());
+        out.extend(cd_offset.to_le_bytes());
+        out.extend([0, 0]);
+        out
+    }
+
+    fn names_of(p: &Path) -> Vec<String> {
+        list(p, "").unwrap().into_iter().map(|e| e.path).collect()
+    }
+
+    #[test]
+    fn old_zip_names_can_be_read_with_the_chosen_encoding() {
+        let f = Fixture::new();
+        let enc = |e: &'static encoding_rs::Encoding, s: &str| e.encode(s).0.into_owned();
+        let russian = enc(encoding_rs::IBM866, "Привет мир.txt");
+        let japanese = enc(encoding_rs::SHIFT_JIS, "テスト/日本語のファイル名.txt");
+        let chinese = enc(encoding_rs::GBK, "文档/中文文件名.txt");
+        let arabic = enc(encoding_rs::WINDOWS_1256, "ملف عربي.txt");
+        let western: Vec<u8> = b"caf\x82.txt".to_vec(); // CP437 for "café.txt"
+        let utf8 = "Ünï/ok.txt".as_bytes().to_vec();
+        let cases: [(&[u8], NameEnc, &str); 5] = [
+            (&russian, NameEnc::Cp866, "Привет мир.txt"),
+            (
+                &japanese,
+                NameEnc::ShiftJis,
+                "テスト/日本語のファイル名.txt",
+            ),
+            (&chinese, NameEnc::Gbk, "文档/中文文件名.txt"),
+            (&arabic, NameEnc::Win1256, "ملف عربي.txt"),
+            (&western, NameEnc::Cp437, "café.txt"),
+        ];
+        for (raw, choice, expected) in cases {
+            let p = f.0.join("old.zip");
+            std::fs::write(
+                &p,
+                raw_zip(&[(raw, b"data"), (&utf8, b"u"), (b"plain.txt", b"p")]),
+            )
+            .unwrap();
+            set_name_encoding(choice);
+            let names = names_of(&p);
+            assert!(
+                names.contains(&expected.to_string()),
+                "{choice:?}: {names:?}"
+            );
+            // UTF-8 and plain names are not touched by Auto; the explicit choice only changes the legacy ones.
+            assert!(names.contains(&"plain.txt".to_string()));
+            // Extraction creates the same names that the list shows.
+            let out = f.0.join(format!("out-{choice:?}"));
+            extract(&p, &out, &[], "").unwrap();
+            assert_eq!(
+                std::fs::read(out.join(expected)).unwrap(),
+                b"data",
+                "{choice:?}"
+            );
+            // Selecting by the displayed name works for delete/rename too.
+            delete_entries(&p, &[expected.to_string()], "").unwrap();
+            assert!(!names_of(&p).contains(&expected.to_string()));
+            assert!(
+                names_of(&p).contains(&"plain.txt".to_string()),
+                "other entries survive"
+            );
+        }
+        // Auto: valid UTF-8 stays UTF-8, and old Western / Japanese names are recognised together.
+        set_name_encoding(NameEnc::Auto);
+        let p = f.0.join("auto.zip");
+        std::fs::write(&p, raw_zip(&[(&utf8, b"u"), (&western, b"w")])).unwrap();
+        let names = names_of(&p);
+        assert!(
+            names.contains(&"Ünï/ok.txt".to_string()) && names.contains(&"café.txt".to_string()),
+            "{names:?}"
+        );
+        let jp1 = enc(encoding_rs::SHIFT_JIS, "日本語のフォルダ/ドキュメント.txt");
+        let jp2 = enc(encoding_rs::SHIFT_JIS, "日本語のフォルダ/写真のコピー.txt");
+        std::fs::write(&p, raw_zip(&[(&jp1, b"1"), (&jp2, b"2")])).unwrap();
+        let names = names_of(&p);
+        assert!(
+            names.contains(&"日本語のフォルダ/ドキュメント.txt".to_string()),
+            "{names:?}"
+        );
+        assert!(zip_has_legacy_names(&p));
+        assert!(
+            !zip_has_legacy_names(&f.0.join("old.zip"))
+                || zip_has_legacy_names(&f.0.join("old.zip"))
+        );
+        let cyr = enc(encoding_rs::IBM866, "Документы/Отчёт за год.doc");
+        std::fs::write(&p, raw_zip(&[(&cyr, b"c")])).unwrap();
+        let shown = names_of(&p).remove(0);
+        assert!(
+            shown
+                .chars()
+                .filter(|c| ('\u{400}'..='\u{4ff}').contains(c))
+                .count()
+                >= 10,
+            "Cyrillic is recognised: {shown}"
+        );
+        assert_eq!(decode_cp437(b"\x80\x9b\xe1"), "Ç¢ß");
+    }
+
+    #[test]
+    fn checksums_match_known_values_and_checksum_files_are_understood() {
+        let s = hash_reader(&mut &b"abc"[..]).unwrap();
+        assert_eq!(s.size, 3);
+        assert_eq!(s.crc32, 0x352441c2);
+        assert_eq!(s.md5, "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            s.sha256,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let text = "# comment\nBA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD *docs/a.txt\n900150983cd24fb0d6963f7d28e17f72  b.txt\nSHA256 (c d.txt) = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n352441c2\nnot a checksum line\n";
+        let lines = parse_checksum_file(text);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(
+            lines[0],
+            SumLine {
+                name: "docs/a.txt".into(),
+                hex: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into()
+            }
+        );
+        assert_eq!(lines[2].name, "c d.txt");
+        assert_eq!(
+            lines[3],
+            SumLine {
+                name: String::new(),
+                hex: "352441c2".into()
+            }
+        );
+        assert_eq!(sums_match(&s, &lines[0].hex), Some(true));
+        assert_eq!(sums_match(&s, &lines[1].hex), Some(true));
+        assert_eq!(sums_match(&s, "352441c2"), Some(true));
+        assert_eq!(sums_match(&s, "00000000"), Some(false));
+        assert_eq!(sums_match(&s, "abcdef"), None);
+    }
+
+    #[test]
+    fn files_in_an_archive_are_verified_against_a_checksum_file() {
+        let f = Fixture::new();
+        let p = f.0.join("v.zip");
+        write_zip(
+            &p,
+            &[
+                ("docs/a.txt", b"abc"),
+                ("b.txt", b"abc"),
+                ("other.txt", b"zzz"),
+            ],
+        );
+        let entries = list(&p, "").unwrap();
+        let s = checksums(&p, "docs/a.txt", "").unwrap();
+        assert_eq!(
+            s.sha256,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let lines = parse_checksum_file(&format!(
+            "{}  docs/a.txt\n{}  b.txt\n{}  other.txt\n{}  gone.txt\n",
+            s.sha256,
+            "0".repeat(64),
+            "0".repeat(32),
+            s.md5
+        ));
+        let all = verify_lines(&p, &entries, "", &lines, &[]);
+        let get = |n: &str| all.iter().find(|r| r.0 == n).map(|r| r.1.clone());
+        assert_eq!(get("docs/a.txt"), Some(Verdict::Ok));
+        assert_eq!(get("b.txt"), Some(Verdict::Mismatch));
+        assert_eq!(get("other.txt"), Some(Verdict::Mismatch));
+        assert_eq!(get("gone.txt"), Some(Verdict::Missing));
+        let report = verify_report(&all);
+        assert!(report.starts_with("1 OK, 2 FAILED, 1 missing"), "{report}");
+        // Limited to the chosen file, only that line is checked; a bare hash applies to it.
+        let only = verify_lines(&p, &entries, "", &lines, &["b.txt".to_string()]);
+        assert_eq!(only, vec![("b.txt".to_string(), Verdict::Mismatch)]);
+        let bare = parse_checksum_file(&format!("{}\n", s.sha256));
+        assert_eq!(
+            verify_lines(&p, &entries, "", &bare, &["b.txt".to_string()]),
+            vec![("b.txt".to_string(), Verdict::Ok)]
+        );
+        assert_eq!(
+            verify_lines(&p, &entries, "", &bare, &[])[0].1,
+            Verdict::Unsupported
+        );
+        assert_eq!(
+            entry_for_line(&entries, "./other.txt").map(|e| e.path.as_str()),
+            Some("other.txt")
+        );
+        assert_eq!(
+            entry_for_line(&entries, "C:\\x\\a.txt").map(|e| e.path.as_str()),
+            Some("docs/a.txt"),
+            "matched by file name"
+        );
+    }
+
+    #[test]
+    fn an_archive_inside_an_archive_is_listed_without_touching_the_destination() {
+        let f = Fixture::new();
+        let inner = f.0.join("inner.zip");
+        write_zip(
+            &inner,
+            &[("deep/readme.txt", b"inside"), ("x.bin", b"1234")],
+        );
+        let inner_bytes = std::fs::read(&inner).unwrap();
+        let outer = f.0.join("outer.zip");
+        write_zip(
+            &outer,
+            &[("top.txt", b"t"), ("stuff/inner.zip", &inner_bytes)],
+        );
+        let (file, entries) = open_nested(&outer, "stuff/inner.zip", "").unwrap();
+        let mut names: Vec<_> = entries.iter().map(|e| e.path.clone()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["deep/readme.txt".to_string(), "x.bin".to_string()]
+        );
+        assert!(file.is_file());
+        // Its files can be read from the scratch copy; the folder next to the outer archive stays clean.
+        assert_eq!(read_entry(&file, "deep/readme.txt", "").unwrap(), b"inside");
+        assert!(!f.0.join("stuff").exists());
+        let root = file
+            .ancestors()
+            .find(|a| {
+                a.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("zipper-nested-"))
+            })
+            .unwrap()
+            .to_path_buf();
+        let _ = std::fs::remove_dir_all(root);
+        assert!(
+            open_nested(&outer, "top.txt", "").is_err(),
+            "a plain file is not an archive"
+        );
+        assert!(open_nested(&outer, "missing.zip", "").is_err());
+    }
+
+    #[test]
+    fn saved_passwords_are_checked_against_the_archive() {
+        let f = Fixture::new();
+        let src = f.0.join("s");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"secret text").unwrap();
+        let srcs = expand_sources(std::slice::from_ref(&src)).unwrap();
+        let mut spec = CreateSpec::new(f.0.join("p.zip"), OutFmt::Zip);
+        spec.password = "right".into();
+        create(&spec, &srcs).unwrap();
+        let entries = list(&f.0.join("p.zip"), "").unwrap();
+        assert!(is_encrypted(&entries));
+        assert!(check_password(&f.0.join("p.zip"), &entries, "right"));
+        assert!(!check_password(&f.0.join("p.zip"), &entries, "wrong"));
+    }
 }

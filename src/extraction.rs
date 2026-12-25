@@ -80,6 +80,7 @@ fn error(e: impl std::fmt::Display) -> String {
 /// Names Windows keeps for devices, with any extension: `CON`, `NUL.txt`, `COM1`, `LPT¹`, `CONIN$`…
 /// Writing such a file would talk to the device instead of making a file, so they are refused.
 /// (Checked on every system so the rule is tested everywhere; it is applied on Windows.)
+#[cfg(any(windows, test))]
 fn is_reserved_windows_name(name: &str) -> bool {
     let stem = name
         .split('.')
@@ -403,6 +404,160 @@ pub fn run(
             Err(messages.join(" "))
         }
     }
+}
+// ---- Smart extract and batch extraction -----------------------------------------------------
+
+/// Where to unpack so there is never an `archive\archive\` doubling: an archive with a single top
+/// folder goes straight into `destination`, anything else into a new folder named after the archive.
+pub fn smart_destination(
+    archive_path: &Path,
+    entries: &[archive::Entry],
+    selected: &[String],
+    destination: &Path,
+) -> PathBuf {
+    let tops: std::collections::BTreeSet<&str> = entries
+        .iter()
+        .filter(|e| {
+            !e.path.is_empty()
+                && e.path != "."
+                && (selected.is_empty() || archive::matches(&e.path, selected))
+        })
+        .filter_map(|e| e.path.split('/').next())
+        .collect();
+    let single_folder = tops.len() == 1 && {
+        let top = *tops.iter().next().expect("one element");
+        entries
+            .iter()
+            .any(|e| e.path == top && e.is_dir || e.path.starts_with(&format!("{top}/")))
+    };
+    if single_folder {
+        destination.to_path_buf()
+    } else {
+        destination.join(archive::base_name(archive_path))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    Done { destination: PathBuf, files: usize },
+    PasswordNeeded,
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct BatchItem {
+    pub archive: PathBuf,
+    pub outcome: Outcome,
+}
+
+fn needs_password(e: &str) -> bool {
+    e.to_lowercase().contains("password")
+}
+
+/// Extracts every archive to its own folder (next to it, or under `into`). Passwords from
+/// `passwords` are tried on protected ones. One failure never stops the others.
+pub fn batch(
+    archives: &[PathBuf],
+    into: Option<&Path>,
+    smart: bool,
+    passwords: &[String],
+) -> Vec<BatchItem> {
+    let mut out = vec![];
+    for (i, p) in archives.iter().enumerate() {
+        progress::overall(
+            &format!("Extracting archive {} of {}", i + 1, archives.len()),
+            archives.len(),
+            i,
+        );
+        if let Err(e) = progress::check() {
+            out.push(BatchItem {
+                archive: p.clone(),
+                outcome: Outcome::Failed(error(e)),
+            });
+            continue;
+        }
+        let outcome = batch_one(p, into, smart, passwords);
+        progress::finish_file();
+        out.push(BatchItem {
+            archive: p.clone(),
+            outcome,
+        });
+    }
+    out
+}
+
+fn batch_one(p: &Path, into: Option<&Path>, smart: bool, passwords: &[String]) -> Outcome {
+    let mut pw = String::new();
+    let mut entries = match archive::list(p, "") {
+        Ok(v) => v,
+        Err(e) if needs_password(&e) => {
+            let Some((good, v)) = passwords
+                .iter()
+                .find_map(|c| archive::list(p, c).ok().map(|v| (c.clone(), v)))
+            else {
+                return Outcome::PasswordNeeded;
+            };
+            pw = good;
+            v
+        }
+        Err(e) => return Outcome::Failed(e),
+    };
+    entries.retain(|e| !e.path.is_empty() && e.path != ".");
+    if pw.is_empty() && archive::is_encrypted(&entries) && !archive::check_password(p, &entries, "")
+    {
+        match passwords
+            .iter()
+            .find(|c| archive::check_password(p, &entries, c))
+        {
+            Some(good) => pw = good.clone(),
+            None => return Outcome::PasswordNeeded,
+        }
+    }
+    let base = match into {
+        Some(d) => d.to_path_buf(),
+        None => p
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(".")),
+    };
+    let dest = if smart {
+        smart_destination(p, &entries, &[], &base)
+    } else {
+        base.join(archive::base_name(p))
+    };
+    let files = entries.iter().filter(|e| !e.is_dir).count();
+    progress::note(&p.file_name().unwrap_or_default().to_string_lossy());
+    match run(p, &dest, &[], &pw, &entries, Conflict::Rename) {
+        Ok(r) => Outcome::Done {
+            destination: r.destination,
+            files,
+        },
+        Err(e) if needs_password(&e) => Outcome::PasswordNeeded,
+        Err(e) => Outcome::Failed(e),
+    }
+}
+
+/// "3 extracted, 1 needs a password, 1 failed" plus one line for each problem.
+pub fn summary(items: &[BatchItem]) -> String {
+    let ok = items
+        .iter()
+        .filter(|i| matches!(i.outcome, Outcome::Done { .. }))
+        .count();
+    let pw = items
+        .iter()
+        .filter(|i| i.outcome == Outcome::PasswordNeeded)
+        .count();
+    let bad = items.len() - ok - pw;
+    let mut s = format!("{ok} extracted OK, {pw} need a password, {bad} failed");
+    for i in items {
+        let name = i.archive.file_name().unwrap_or_default().to_string_lossy();
+        match &i.outcome {
+            Outcome::PasswordNeeded => s.push_str(&format!("\nPassword needed: {name}")),
+            Outcome::Failed(e) => s.push_str(&format!("\nFailed: {name} — {e}")),
+            Outcome::Done { .. } => {}
+        }
+    }
+    s
 }
 
 #[cfg(test)]
@@ -908,159 +1063,4 @@ mod tests {
         }
         assert!(relative("folder/COM10.txt").is_ok());
     }
-}
-
-// ---- Smart extract and batch extraction -----------------------------------------------------
-
-/// Where to unpack so there is never an `archive\archive\` doubling: an archive with a single top
-/// folder goes straight into `destination`, anything else into a new folder named after the archive.
-pub fn smart_destination(
-    archive_path: &Path,
-    entries: &[archive::Entry],
-    selected: &[String],
-    destination: &Path,
-) -> PathBuf {
-    let tops: std::collections::BTreeSet<&str> = entries
-        .iter()
-        .filter(|e| {
-            !e.path.is_empty()
-                && e.path != "."
-                && (selected.is_empty() || archive::matches(&e.path, selected))
-        })
-        .filter_map(|e| e.path.split('/').next())
-        .collect();
-    let single_folder = tops.len() == 1 && {
-        let top = *tops.iter().next().expect("one element");
-        entries
-            .iter()
-            .any(|e| e.path == top && e.is_dir || e.path.starts_with(&format!("{top}/")))
-    };
-    if single_folder {
-        destination.to_path_buf()
-    } else {
-        destination.join(archive::base_name(archive_path))
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Outcome {
-    Done { destination: PathBuf, files: usize },
-    PasswordNeeded,
-    Failed(String),
-}
-
-#[derive(Clone, Debug)]
-pub struct BatchItem {
-    pub archive: PathBuf,
-    pub outcome: Outcome,
-}
-
-fn needs_password(e: &str) -> bool {
-    e.to_lowercase().contains("password")
-}
-
-/// Extracts every archive to its own folder (next to it, or under `into`). Passwords from
-/// `passwords` are tried on protected ones. One failure never stops the others.
-pub fn batch(
-    archives: &[PathBuf],
-    into: Option<&Path>,
-    smart: bool,
-    passwords: &[String],
-) -> Vec<BatchItem> {
-    let mut out = vec![];
-    for (i, p) in archives.iter().enumerate() {
-        progress::overall(
-            &format!("Extracting archive {} of {}", i + 1, archives.len()),
-            archives.len(),
-            i,
-        );
-        if let Err(e) = progress::check() {
-            out.push(BatchItem {
-                archive: p.clone(),
-                outcome: Outcome::Failed(error(e)),
-            });
-            continue;
-        }
-        let outcome = batch_one(p, into, smart, passwords);
-        progress::finish_file();
-        out.push(BatchItem {
-            archive: p.clone(),
-            outcome,
-        });
-    }
-    out
-}
-
-fn batch_one(p: &Path, into: Option<&Path>, smart: bool, passwords: &[String]) -> Outcome {
-    let mut pw = String::new();
-    let mut entries = match archive::list(p, "") {
-        Ok(v) => v,
-        Err(e) if needs_password(&e) => {
-            let Some((good, v)) = passwords
-                .iter()
-                .find_map(|c| archive::list(p, c).ok().map(|v| (c.clone(), v)))
-            else {
-                return Outcome::PasswordNeeded;
-            };
-            pw = good;
-            v
-        }
-        Err(e) => return Outcome::Failed(e),
-    };
-    entries.retain(|e| !e.path.is_empty() && e.path != ".");
-    if pw.is_empty() && archive::is_encrypted(&entries) && !archive::check_password(p, &entries, "")
-    {
-        match passwords
-            .iter()
-            .find(|c| archive::check_password(p, &entries, c))
-        {
-            Some(good) => pw = good.clone(),
-            None => return Outcome::PasswordNeeded,
-        }
-    }
-    let base = match into {
-        Some(d) => d.to_path_buf(),
-        None => p
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from(".")),
-    };
-    let dest = if smart {
-        smart_destination(p, &entries, &[], &base)
-    } else {
-        base.join(archive::base_name(p))
-    };
-    let files = entries.iter().filter(|e| !e.is_dir).count();
-    progress::note(&p.file_name().unwrap_or_default().to_string_lossy());
-    match run(p, &dest, &[], &pw, &entries, Conflict::Rename) {
-        Ok(r) => Outcome::Done {
-            destination: r.destination,
-            files,
-        },
-        Err(e) if needs_password(&e) => Outcome::PasswordNeeded,
-        Err(e) => Outcome::Failed(e),
-    }
-}
-
-/// "3 extracted, 1 needs a password, 1 failed" plus one line for each problem.
-pub fn summary(items: &[BatchItem]) -> String {
-    let ok = items
-        .iter()
-        .filter(|i| matches!(i.outcome, Outcome::Done { .. }))
-        .count();
-    let pw = items
-        .iter()
-        .filter(|i| i.outcome == Outcome::PasswordNeeded)
-        .count();
-    let bad = items.len() - ok - pw;
-    let mut s = format!("{ok} extracted OK, {pw} need a password, {bad} failed");
-    for i in items {
-        let name = i.archive.file_name().unwrap_or_default().to_string_lossy();
-        match &i.outcome {
-            Outcome::PasswordNeeded => s.push_str(&format!("\nPassword needed: {name}")),
-            Outcome::Failed(e) => s.push_str(&format!("\nFailed: {name} — {e}")),
-            Outcome::Done { .. } => {}
-        }
-    }
-    s
 }
