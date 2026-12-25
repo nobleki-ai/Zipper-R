@@ -198,7 +198,7 @@ cargo run --release -- --screenshot out.png   # save a picture of the window and
 
 ## Publishing a release (maintainers)
 
-1. Bump `version` in `Cargo.toml`, move the changes into a new `## [x.y.z] - date` section of `CHANGELOG.md` (it becomes the
+1. Bump `version` in `Cargo.toml`, update `Cargo.lock`, move the changes into a new `## [x.y.z] - date` section of `CHANGELOG.md` (it becomes the
    release notes), update the README, and run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
    and `cargo deny check`. Run `cargo about generate about.hbs > THIRD-PARTY-NOTICES.txt` to refresh the licence list that is
    built into the program (Help > Open-source licences) and commit it.

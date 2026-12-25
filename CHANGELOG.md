@@ -12,6 +12,8 @@ Polish and small hardening; no new features.
 - Office files that can contain macros (`docm`, `dotm`, `xlsm`, `xltm`, `xlam`, `pptm`, `potm`, `ppam`) still open, but first ask: "This file can contain macros – open it only if you trust the archive" with Open and Cancel.
 - Windows device names are refused when extracting, also `CONIN$`, `CONOUT$`, `COM0`, `LPT0` and the superscript forms `COM¹`–`COM³` and `LPT¹`–`LPT³`.
 - *Check for updates* on Windows runs Windows' own `curl.exe` by its full path (`%SystemRoot%\System32\curl.exe`); if it is missing the Help window says so and offers the releases page instead.
+- Align the package version with the release tag so release builds use consistent version metadata.
+- Fix release publishing for Windows installers.
 
 ### Changed
 - The empty start screen lists recent archives once (on the right, with New and Open); the left side shows only Locations, and the archive tree once an archive is open.
