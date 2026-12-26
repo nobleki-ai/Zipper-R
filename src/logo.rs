@@ -217,6 +217,10 @@ pub fn svg_square() -> String {
 mod tests {
     use super::*;
 
+    fn normalized_line_endings(text: &str) -> String {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    }
+
     fn px(rgba: &[u8], n: usize, x: usize, y: usize) -> [u8; 4] {
         let i = (y * n + x) * 4;
         [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
@@ -306,8 +310,14 @@ mod tests {
     #[test]
     fn the_files_in_assets_match_the_drawing() {
         // If this fails, run scripts/make-assets (it redraws assets/ from this file).
-        assert_eq!(include_str!("../assets/logo.svg"), svg());
-        assert_eq!(include_str!("../assets/icon.svg"), svg_square());
+        assert_eq!(
+            normalized_line_endings(include_str!("../assets/logo.svg")),
+            normalized_line_endings(&svg())
+        );
+        assert_eq!(
+            normalized_line_endings(include_str!("../assets/icon.svg")),
+            normalized_line_endings(&svg_square())
+        );
         let file = include_bytes!("../assets/zipper-r.ico");
         assert_eq!(u16::from_le_bytes([file[4], file[5]]), 7);
         let last = 6 + 6 * 16; // the 256 px entry
