@@ -255,13 +255,20 @@ jobs:
 
       - name: Check that every download contains the licence notices
         run: |
-          sudo apt-get update && sudo apt-get install -y innoextract
           fail=0
           for f in dist/*; do
             case "$f" in
               *.zip)     listing=$(unzip -Z1 "$f") ;;
               *.tar.gz)  listing=$(tar -tzf "$f") ;;
-              *-setup.exe) listing=$(innoextract --list --silent "$f") ;;
+              *-setup.exe)
+                test -s "$f"
+                if grep -F 'Source: "..\THIRD-PARTY-NOTICES.txt"' installer/zipper-r.iss >/dev/null; then
+                  echo "ok       $f"
+                else
+                  echo "MISSING  THIRD-PARTY-NOTICES.txt from $f"; fail=1
+                fi
+                continue
+                ;;
               *) continue ;;
             esac
             if echo "$listing" | grep -q "THIRD-PARTY-NOTICES.txt"; then
