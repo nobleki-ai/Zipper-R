@@ -9,6 +9,7 @@ mod demo;
 mod extra;
 mod extraction;
 mod icons;
+mod logo;
 mod preview;
 mod progress;
 mod shell;
@@ -228,6 +229,7 @@ struct App {
     open_map: std::collections::HashMap<PathBuf, (PathBuf, String, String)>,
     update_idx: Option<usize>,
     macro_ok: bool,
+    logo_tex: Option<egui::TextureHandle>,
     last_watch_check: Instant,
     // Only the Windows-only Settings > Integration section reads these.
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -290,42 +292,12 @@ enum Dialog {
     ConfirmClose,
 }
 
+/// The window icon (the same drawing as the logo, see logo.rs).
 fn app_icon() -> egui::IconData {
-    icon_rgba(64)
-}
-
-/// The program icon drawn at `n` x `n` pixels.
-fn icon_rgba(n: usize) -> egui::IconData {
-    let k = n as f32 / 64.0;
-    let mut px = vec![0u8; n * n * 4];
-    let seg = |x: f32, y: f32, a: (f32, f32), b: (f32, f32)| {
-        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-        let t = (((x - a.0) * dx + (y - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
-        ((x - a.0 - t * dx).powi(2) + (y - a.1 - t * dy).powi(2)).sqrt()
-    };
-    for y in 0..n {
-        for x in 0..n {
-            let (fx, fy) = ((x as f32 + 0.5) / k, (y as f32 + 0.5) / k);
-            let r = 14.0;
-            let (cx, cy) = (fx.clamp(r, 64.0 - r), fy.clamp(r, 64.0 - r));
-            if ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt() <= r {
-                let z = seg(fx, fy, (19.0, 20.0), (45.0, 20.0)) < 3.2
-                    || seg(fx, fy, (45.0, 20.0), (19.0, 44.0)) < 3.2
-                    || seg(fx, fy, (19.0, 44.0), (45.0, 44.0)) < 3.2;
-                let c = if z {
-                    [255, 255, 255, 255]
-                } else {
-                    [37, 99, 235, 255]
-                };
-                let i = (y * n + x) * 4;
-                px[i..i + 4].copy_from_slice(&c);
-            }
-        }
-    }
     egui::IconData {
-        rgba: px,
-        width: n as u32,
-        height: n as u32,
+        rgba: logo::rgba(128),
+        width: 128,
+        height: 128,
     }
 }
 
@@ -336,14 +308,32 @@ fn main() -> eframe::Result {
         // Used by the automated test and by support: proves the crash report works.
         panic!("crash test requested with --crash-test");
     }
-    if let Some(i) = args.iter().position(|a| a == "--write-icon") {
-        // Release packaging: writes the app icon as a PNG (default 256 pixels).
-        let size: u32 = args.get(i + 2).and_then(|s| s.parse().ok()).unwrap_or(256);
-        let icon = icon_rgba(size as usize);
-        let ok = args.get(i + 1).is_some_and(|p| {
-            image::save_buffer(p, &icon.rgba, size, size, image::ColorType::Rgba8).is_ok()
-        });
-        std::process::exit(if ok { 0 } else { 1 });
+    // Release packaging and the asset script: write the icon and logo files.
+    //   --write-icon <png> [size]   --write-ico <ico>   --write-svg <svg> [square]
+    if let Some(i) = args.iter().position(|a| a.starts_with("--write-")) {
+        let path = args.get(i + 1).cloned().unwrap_or_default();
+        let result: Result<(), String> = match args[i].as_str() {
+            "--write-icon" => {
+                let size: usize = args.get(i + 2).and_then(|s| s.parse().ok()).unwrap_or(256);
+                logo::png(size).and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string()))
+            }
+            "--write-ico" => {
+                logo::ico().and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string()))
+            }
+            "--write-svg" => {
+                let svg = if args.get(i + 2).is_some_and(|a| a == "square") {
+                    logo::svg_square()
+                } else {
+                    logo::svg()
+                };
+                std::fs::write(&path, svg).map_err(|e| e.to_string())
+            }
+            _ => Err("unknown option".into()),
+        };
+        if let Err(e) = &result {
+            eprintln!("{e}");
+        }
+        std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
     // Run by the Windows installer for the ticked tasks: `--register-shell [--menu] [--assoc]`.
     if let Some((menu, assoc)) = shell::parse_register(&args) {

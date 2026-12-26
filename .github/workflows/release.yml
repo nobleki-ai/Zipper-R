@@ -1,7 +1,7 @@
 name: Release
 
 # Builds Zipper-R for Windows, Linux and macOS and publishes a GitHub Release.
-# Start it by pushing a tag such as  v0.9.0  (or  v0.9.0-rc1  for a test release, which is
+# Start it by pushing a tag such as  v0.9.1  (or  v0.9.1-rc1  for a test release, which is
 # published as a pre-release), or run it by hand from the Actions tab.
 #
 # What a release contains
@@ -86,7 +86,7 @@ jobs:
         run: |
           cargo_version=$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; print(json.load(sys.stdin)['packages'][0]['version'])")
           tag="${GITHUB_REF_NAME#v}"
-          base="${tag%%-*}"   # v0.9.0-rc1 -> 0.9.0
+          base="${tag%%-*}"   # v0.9.1-rc1 -> 0.9.1
           if [ "$base" != "$cargo_version" ]; then
             echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $cargo_version" >&2
             exit 1

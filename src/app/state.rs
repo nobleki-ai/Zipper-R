@@ -64,6 +64,7 @@ impl App {
             open_map: Default::default(),
             update_idx: None,
             macro_ok: false,
+            logo_tex: None,
             last_watch_check: Instant::now(),
             shell_menu: false,
             shell_assoc: false,

@@ -8,7 +8,13 @@ impl App {
         egui::Window::new("Help").open(&mut open).default_width(730.0).resizable(true)
                 .collapsible(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                     egui::ScrollArea::both().max_height(480.0).show(ui, |ui| {
-                        ui.heading(format!("Zipper-R {}", update::VERSION));
+                        let logo = self.logo_tex.clone();
+                        ui.horizontal(|ui| {
+                            if let Some(t) = &logo {
+                                ui.image((t.id(), vec2(44.0, 44.0)));
+                            }
+                            ui.heading(format!("Zipper-R {}", update::VERSION));
+                        });
                         ui.label("A small, free archive manager. MIT licence.");
                         if ui.add(egui::Label::new(RichText::new(update::REPO_URL).color(BLUE).underline()).sense(Sense::click())).clicked() {
                             let _ = update::open_url(update::REPO_URL);

@@ -244,7 +244,7 @@ mod tests {
 
     #[test]
     fn the_version_matches_the_package() {
-        assert_eq!(VERSION, "0.9.0");
+        assert_eq!(VERSION, "0.9.1");
         assert!(REPO_URL.ends_with(REPO));
     }
     #[cfg(windows)]

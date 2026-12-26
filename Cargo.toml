@@ -1,6 +1,6 @@
 [package]
 name = "zipper"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2024"
 description = "Zipper-R — a small, clean archive manager: open, extract, edit and convert ZIP, RAR, 7z, TAR and more"
 license = "MIT"
@@ -77,3 +77,6 @@ version = "0.8"
 
 [dependencies.chardetng]
 version = "1"
+
+[build-dependencies]
+winresource = "0.1"

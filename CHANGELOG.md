@@ -3,6 +3,17 @@
 All notable changes to Zipper-R. The release workflow publishes the section of the tag's version as the release notes,
 so keep the heading format `## [x.y.z] - yyyy-mm-dd`.
 
+## [0.9.1] - 2026-12-26
+
+A new icon and logo, and the release fixes.
+
+### Added
+- **New icon and logo:** a blue rounded square with a white zip fastener. It is the window and taskbar icon, is built into `zipper-r.exe` (Explorer, the installer and shortcuts show it), is the logo in the title bar and in Help, and is used for the Linux and macOS icons.
+- `assets/` holds `logo.svg`, `icon.svg`, `icon-256.png`, `icon-512.png` and `zipper-r.ico`; `scripts/make-assets` redraws them from `src/logo.rs`. The program writes them itself with `--write-icon`, `--write-ico` and `--write-svg`.
+
+### Fixed
+- The CI lint step (`clippy`) passes: in `archive.rs` and `extraction.rs` the test modules now come last in the file.
+
 ## [0.9.0] - 2026-12-25
 
 Polish and small hardening; no new features.

@@ -35,13 +35,25 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maxed));
                 }
                 ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
-                    ui.painter().rect_filled(r, 6.0, BLUE);
-                    ui.painter().text(
-                        r.center(),
-                        Align2::CENTER_CENTER,
-                        "Z",
-                        FontId::proportional(15.0),
+                    // The Zipper-R logo (drawn once at 128 px and scaled down by the graphics card).
+                    let logo_id = self
+                        .logo_tex
+                        .get_or_insert_with(|| {
+                            ctx.load_texture(
+                                "zipper-r-logo",
+                                egui::ColorImage::from_rgba_unmultiplied(
+                                    [128, 128],
+                                    &logo::rgba(128),
+                                ),
+                                egui::TextureOptions::LINEAR,
+                            )
+                        })
+                        .id();
+                    let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+                    ui.painter().image(
+                        logo_id,
+                        r,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                         Color32::WHITE,
                     );
                     ui.label(
